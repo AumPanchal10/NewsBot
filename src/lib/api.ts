@@ -1,4 +1,5 @@
 import type {
+  AiUsageSummary,
   AppSettings,
   ArticleAiAnalysis,
   ArticleRecord,
@@ -34,6 +35,7 @@ export interface BootstrapResponse {
   workspaces: WorkspaceSummary[];
   emailCapabilities: ServerEmailCapabilities;
   geminiConfigured?: boolean;
+  aiUsage?: AiUsageSummary;
 }
 
 export interface AuthStatusResponse {
@@ -303,7 +305,13 @@ export const api = {
     }),
 
   analyzeArticle: (articleId: string, force = false) =>
-    requestJson<{ articleId: string; cached: boolean; aiAnalysis: ArticleAiAnalysis }>(
+    requestJson<{
+      articleId: string;
+      cached: boolean;
+      deduplicated?: boolean;
+      aiAnalysis: ArticleAiAnalysis;
+      aiUsage?: AiUsageSummary;
+    }>(
       `/api/articles/${encodeURIComponent(articleId)}/analyze`,
       {
         method: 'POST',
@@ -312,15 +320,18 @@ export const api = {
     ),
 
   getWeeklyBriefings: () =>
-    requestJson<{ briefings: WeeklyExecutiveBriefing[]; geminiConfigured: boolean }>(
-      '/api/briefing/weekly'
-    ),
+    requestJson<{
+      briefings: WeeklyExecutiveBriefing[];
+      geminiConfigured: boolean;
+      aiUsage?: AiUsageSummary;
+    }>('/api/briefing/weekly'),
 
   generateWeeklyBriefing: () =>
-    requestJson<{ briefing: WeeklyExecutiveBriefing; briefings: WeeklyExecutiveBriefing[] }>(
-      '/api/briefing/weekly',
-      {
-        method: 'POST',
-      }
-    ),
+    requestJson<{
+      briefing: WeeklyExecutiveBriefing;
+      briefings: WeeklyExecutiveBriefing[];
+      aiUsage?: AiUsageSummary;
+    }>('/api/briefing/weekly', {
+      method: 'POST',
+    }),
 };

@@ -5,6 +5,7 @@ import path from 'node:path';
 import { getDefaultCategoryRules, getDefaultSettings } from './config.ts';
 import { getDefaultSources } from './sourceRegistry.ts';
 import type {
+  AiUsageSummary,
   AppSettings,
   ArticleRecord,
   CategoryRuleConfig,
@@ -40,6 +41,24 @@ export interface WorkspaceMemberRecord {
   joinedAt: string;
 }
 
+export interface DailyAiUsageUserRecord {
+  requests: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface DailyAiUsageRecord {
+  dateKey: string;
+  requests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  tokensEstimated: boolean;
+  byUser: Record<string, DailyAiUsageUserRecord>;
+  updatedAt: string;
+}
+
 export interface WorkspaceRecord {
   workspaceId: string;
   name: string;
@@ -53,6 +72,7 @@ export interface WorkspaceRecord {
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings: WeeklyExecutiveBriefing[];
+  aiUsage: DailyAiUsageRecord[];
 }
 
 export interface PasswordResetRecord {
@@ -240,6 +260,7 @@ export function createWorkspaceRecord(params: {
     logs: [],
     weeklyInsights: [],
     weeklyBriefings: [],
+    aiUsage: [],
   };
 }
 
@@ -268,6 +289,7 @@ export function createInitialDatabase(): PersistentDatabase {
         logs: [],
         weeklyInsights: [],
         weeklyBriefings: [],
+        aiUsage: [],
       },
     ],
   };
@@ -286,6 +308,15 @@ function pruneEphemeralRecords(db: PersistentDatabase, nowMs = Date.now()): void
   db.rateLimits = (db.rateLimits || [])
     .filter((b) => b.resetAt > nowMs)
     .slice(-MAX_RATE_LIMIT_BUCKETS);
+
+  const aiUsageCutoff = new Date(nowMs - 30 * 24 * 3600 * 1000).toISOString().slice(0, 10);
+  for (const ws of db.workspaces || []) {
+    if (!Array.isArray(ws.aiUsage)) {
+      ws.aiUsage = [];
+    } else {
+      ws.aiUsage = ws.aiUsage.filter((u) => u.dateKey >= aiUsageCutoff).slice(-31);
+    }
+  }
 }
 
 /**
@@ -343,6 +374,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
         logs: Array.isArray(ws.logs) ? ws.logs : [],
         weeklyInsights: Array.isArray(ws.weeklyInsights) ? ws.weeklyInsights : [],
         weeklyBriefings: Array.isArray(ws.weeklyBriefings) ? ws.weeklyBriefings : [],
+        aiUsage: Array.isArray(ws.aiUsage) ? ws.aiUsage : [],
       };
     });
 
@@ -433,6 +465,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
           ? (parsed.weeklyInsights as WeeklyInsightRecord[])
           : [],
         weeklyBriefings: [],
+        aiUsage: [],
       },
     ],
   };
@@ -769,8 +802,13 @@ export async function releaseCollectionLease(workspaceId: string): Promise<void>
 }
 
 /**
- * Deployment-aware rate-limit adapter backed by PersistentDatabase.
- * Swap this single function for Redis/Firestore transactions when scaling horizontally.
+ * Single-instance / shared-disk rate-limit adapter backed by PersistentDatabase.
+ *
+ * IMPORTANT: Local JSON file storage with advisory file locking is safe for a
+ * single server instance (or instances sharing a POSIX volume), NOT for
+ * horizontally scaled stateless containers. Before deploying multiple
+ * independent replicas, replace mutateDatabase()/checkDurableRateLimit() with
+ * a distributed store (e.g., Firestore transactions or Redis).
  */
 export async function checkDurableRateLimit(
   key: string,
@@ -797,3 +835,153 @@ export async function checkDurableRateLimit(
     return true;
   });
 }
+
+function readPositiveEnvNumber(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+export function getAiUsageLimits(): {
+  maxDailyRequests: number;
+  maxDailyUserRequests: number;
+  dailyBudgetUsd: number;
+} {
+  return {
+    maxDailyRequests: Math.floor(readPositiveEnvNumber('AI_DAILY_WORKSPACE_MAX_REQUESTS', 50)),
+    maxDailyUserRequests: Math.floor(readPositiveEnvNumber('AI_DAILY_USER_MAX_REQUESTS', 20)),
+    dailyBudgetUsd: readPositiveEnvNumber('AI_DAILY_WORKSPACE_BUDGET_USD', 1.0),
+  };
+}
+
+export function getUtcDateKey(nowMs = Date.now()): string {
+  return new Date(nowMs).toISOString().slice(0, 10);
+}
+
+export function getWorkspaceAiUsageSummary(
+  workspace: WorkspaceRecord,
+  userId?: string,
+  nowMs = Date.now()
+): AiUsageSummary {
+  const dateKey = getUtcDateKey(nowMs);
+  const limits = getAiUsageLimits();
+  const record = (workspace.aiUsage || []).find((u) => u.dateKey === dateKey);
+  const userBucket = userId && record?.byUser ? record.byUser[userId] : undefined;
+  const requestsToday = record?.requests || 0;
+  const userRequestsToday = userBucket?.requests || 0;
+  const estimatedCostUsd = Number((record?.estimatedCostUsd || 0).toFixed(6));
+  const budgetExceeded =
+    requestsToday >= limits.maxDailyRequests ||
+    userRequestsToday >= limits.maxDailyUserRequests ||
+    estimatedCostUsd >= limits.dailyBudgetUsd;
+
+  return {
+    dateKey,
+    requestsToday,
+    maxDailyRequests: limits.maxDailyRequests,
+    userRequestsToday,
+    maxDailyUserRequests: limits.maxDailyUserRequests,
+    inputTokens: record?.inputTokens || 0,
+    outputTokens: record?.outputTokens || 0,
+    totalTokens: record?.totalTokens || 0,
+    estimatedCostUsd,
+    dailyBudgetUsd: limits.dailyBudgetUsd,
+    tokensEstimated: Boolean(record?.tokensEstimated),
+    budgetExceeded,
+  };
+}
+
+export function checkWorkspaceAiQuota(
+  workspace: WorkspaceRecord,
+  userId: string,
+  nowMs = Date.now()
+): { allowed: boolean; reason?: string; summary: AiUsageSummary } {
+  const summary = getWorkspaceAiUsageSummary(workspace, userId, nowMs);
+  if (summary.requestsToday >= summary.maxDailyRequests) {
+    return {
+      allowed: false,
+      reason: `Daily workspace AI limit reached (${summary.requestsToday}/${summary.maxDailyRequests} requests). Resets at 00:00 UTC.`,
+      summary,
+    };
+  }
+  if (summary.userRequestsToday >= summary.maxDailyUserRequests) {
+    return {
+      allowed: false,
+      reason: `Your daily AI analysis limit has been reached (${summary.userRequestsToday}/${summary.maxDailyUserRequests} requests). Resets at 00:00 UTC.`,
+      summary,
+    };
+  }
+  if (summary.estimatedCostUsd >= summary.dailyBudgetUsd) {
+    return {
+      allowed: false,
+      reason: `Daily workspace AI budget reached ($${summary.estimatedCostUsd.toFixed(4)} / $${summary.dailyBudgetUsd.toFixed(2)}). Resets at 00:00 UTC.`,
+      summary,
+    };
+  }
+  return { allowed: true, summary };
+}
+
+export async function recordWorkspaceAiUsage(
+  workspaceId: string,
+  userId: string,
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    estimated: boolean;
+  },
+  nowMs = Date.now()
+): Promise<AiUsageSummary | null> {
+  const dateKey = getUtcDateKey(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+
+  return mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) return null;
+    if (!Array.isArray(ws.aiUsage)) ws.aiUsage = [];
+    let record = ws.aiUsage.find((u) => u.dateKey === dateKey);
+    if (!record) {
+      record = {
+        dateKey,
+        requests: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        tokensEstimated: false,
+        byUser: {},
+        updatedAt: nowIso,
+      };
+      ws.aiUsage.push(record);
+    }
+
+    const inputTokens = Math.max(0, Math.round(usage.inputTokens));
+    const outputTokens = Math.max(0, Math.round(usage.outputTokens));
+    const totalTokens = Math.max(inputTokens + outputTokens, Math.round(usage.totalTokens));
+    const cost = Math.max(0, Number(usage.estimatedCostUsd) || 0);
+
+    record.requests += 1;
+    record.inputTokens += inputTokens;
+    record.outputTokens += outputTokens;
+    record.totalTokens += totalTokens;
+    record.estimatedCostUsd = Number((record.estimatedCostUsd + cost).toFixed(6));
+    record.tokensEstimated = record.tokensEstimated || usage.estimated;
+    record.updatedAt = nowIso;
+
+    if (!record.byUser) record.byUser = {};
+    const userRec = record.byUser[userId] || {
+      requests: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+    };
+    userRec.requests += 1;
+    userRec.totalTokens += totalTokens;
+    userRec.estimatedCostUsd = Number((userRec.estimatedCostUsd + cost).toFixed(6));
+    record.byUser[userId] = userRec;
+
+    return getWorkspaceAiUsageSummary(ws, userId, nowMs);
+  });
+}
+

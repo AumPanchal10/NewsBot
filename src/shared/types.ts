@@ -94,6 +94,7 @@ export interface IndustryRelevanceInfo {
 export interface ArticleAiAnalysis {
   analyzedAt: string;
   model: string;
+  isAiGenerated?: true;
   whyItMatters: {
     whatHappened: string;
     whyItMatters: string;
@@ -113,9 +114,11 @@ export interface WeeklyExecutiveBriefing {
   briefingId: string;
   generatedAt: string;
   model: string;
+  isAiGenerated?: true;
   periodLabel: string;
   articleCountAnalyzed: number;
   fiveImportantDevelopments: Array<{
+    sourceArticleId?: string;
     headline: string;
     publisher: string;
     articleUrl: string;
@@ -126,6 +129,21 @@ export interface WeeklyExecutiveBriefing {
   industryImplications: string[];
   notableCompanyAnnouncements: string[];
   discussionQuestions: string[];
+}
+
+export interface AiUsageSummary {
+  dateKey: string;
+  requestsToday: number;
+  maxDailyRequests: number;
+  userRequestsToday: number;
+  maxDailyUserRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  dailyBudgetUsd: number;
+  tokensEstimated: boolean;
+  budgetExceeded: boolean;
 }
 
 export interface CategoryRuleConfig {

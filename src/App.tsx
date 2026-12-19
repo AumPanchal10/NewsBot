@@ -489,6 +489,7 @@ export default function App() {
                 weeklyInsights={state.weeklyInsights}
                 weeklyBriefings={state.weeklyBriefings || []}
                 canGenerateBriefing={(state.role || 'admin') !== 'viewer'}
+                aiUsage={state.aiUsage}
                 isCollecting={isCollecting}
                 onRunCollection={handleRunCollection}
                 onRefresh={refreshState}
@@ -526,6 +527,8 @@ export default function App() {
               <NewsArchive
                 archive={state.archive}
                 weeklyInsights={state.weeklyInsights}
+                canRunAi={(state.role || 'admin') !== 'viewer'}
+                aiUsage={state.aiUsage}
                 onRefresh={refreshState}
                 onNotify={notify}
               />

@@ -3,6 +3,7 @@ import { Bookmark, Loader2, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-r
 import { api } from '../lib/api';
 import { computeIndustryRelevance } from '../shared/industryRelevance';
 import type {
+  AiUsageSummary,
   ArticleAiAnalysis,
   ArticleRecord,
   PrimaryCategory,
@@ -14,6 +15,8 @@ import type {
 interface NewsArchiveProps {
   archive: ArticleRecord[];
   weeklyInsights: WeeklyInsightRecord[];
+  canRunAi?: boolean;
+  aiUsage?: AiUsageSummary;
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -30,6 +33,8 @@ const CATEGORIES: PrimaryCategory[] = [
 export const NewsArchive: React.FC<NewsArchiveProps> = ({
   archive,
   weeklyInsights,
+  canRunAi = true,
+  aiUsage,
   onRefresh,
   onNotify,
 }) => {
@@ -46,9 +51,14 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
   const [tab, setTab] = useState<'archive' | 'insights'>('archive');
   const [recatId, setRecatId] = useState<string | null>(null);
   const [expandedAiId, setExpandedAiId] = useState<string | null>(null);
+  const [confirmAiId, setConfirmAiId] = useState<string | null>(null);
+  const [confirmForceRefresh, setConfirmForceRefresh] = useState(false);
   const [aiCache, setAiCache] = useState<Record<string, ArticleAiAnalysis>>({});
   const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
   const [aiErrors, setAiErrors] = useState<Record<string, string>>({});
+  const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
+
+  const effectiveUsage = localAiUsage || aiUsage;
 
   const uniquePublishers = useMemo(() => {
     return [...new Set(archive.map((a) => a.publisher))].sort();
@@ -124,19 +134,11 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     }
   };
 
-  const handleToggleWhyItMatters = async (article: ArticleRecord, force = false) => {
+  const runArticleAnalysis = async (article: ArticleRecord, force = false) => {
     const id = article.articleId;
-    if (!force && expandedAiId === id) {
-      setExpandedAiId(null);
-      return;
-    }
+    setConfirmAiId(null);
+    setConfirmForceRefresh(false);
     setExpandedAiId(id);
-
-    const existing = aiCache[id] || article.aiAnalysis;
-    if (existing && !force) {
-      return;
-    }
-
     setAiLoadingId(id);
     setAiErrors((prev) => {
       const next = { ...prev };
@@ -146,6 +148,9 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     try {
       const res = await api.analyzeArticle(id, force);
       setAiCache((prev) => ({ ...prev, [id]: res.aiAnalysis }));
+      if (res.aiUsage) {
+        setLocalAiUsage(res.aiUsage);
+      }
       if (!res.cached) {
         await onRefresh();
       }
@@ -158,6 +163,32 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     }
   };
 
+  const handleToggleWhyItMatters = (article: ArticleRecord, force = false) => {
+    const id = article.articleId;
+    if (!force && expandedAiId === id) {
+      setExpandedAiId(null);
+      setConfirmAiId(null);
+      setConfirmForceRefresh(false);
+      return;
+    }
+
+    const existing = aiCache[id] || article.aiAnalysis;
+    if (existing && !force) {
+      setExpandedAiId(id);
+      setConfirmAiId(null);
+      return;
+    }
+
+    if (!canRunAi) {
+      onNotify('Only editors or admins can generate new AI article analysis.', 'info');
+      return;
+    }
+
+    setExpandedAiId(id);
+    setConfirmAiId(id);
+    setConfirmForceRefresh(force);
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -166,6 +197,15 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
           <p className="mt-1 text-sm text-[#64748B]">
             Filter collected intelligence, recategorize articles manually, and bookmark topics for 3x weekly brainstorming.
           </p>
+          {effectiveUsage && (
+            <p className="mt-1 text-[11px] font-mono-tabular text-[#64748B]">
+              AI usage today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} workspace runs
+              {' · '}
+              Your quota: {effectiveUsage.userRequestsToday}/{effectiveUsage.maxDailyUserRequests}
+              {' · '}
+              Est. ${effectiveUsage.estimatedCostUsd.toFixed(4)} / ${effectiveUsage.dailyBudgetUsd.toFixed(2)}
+            </p>
+          )}
         </div>
 
         <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
@@ -354,18 +394,24 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                       </div>
 
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
-                        <button
-                          type="button"
-                          onClick={() => handleToggleWhyItMatters(article)}
-                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-                            isAiOpen || analysis
-                              ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
-                              : 'border-[#E5EAF2] bg-white text-[#334155] hover:bg-slate-50'
-                          }`}
-                        >
-                          <Sparkles className="h-3.5 w-3.5" />
-                          {isAiOpen ? 'Hide Insight' : 'Why It Matters'}
-                        </button>
+                        {(analysis || canRunAi) && (
+                          <button
+                            type="button"
+                            onClick={() => handleToggleWhyItMatters(article)}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                              isAiOpen || analysis
+                                ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
+                                : 'border-[#E5EAF2] bg-white text-[#334155] hover:bg-slate-50'
+                            }`}
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            {isAiOpen
+                              ? 'Hide Insight'
+                              : analysis
+                                ? 'View Insight'
+                                : 'Why It Matters'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => handleBookmarkInsight(article)}
@@ -432,8 +478,11 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                             <span className="ml-2 font-normal text-[#64748B]">
                               Industry Relevance: {relevance.label}
                             </span>
+                            <span className="ml-2 font-normal text-[#64748B]">
+                              · AI-generated interpretation (not verified reporting)
+                            </span>
                           </div>
-                          {analysis && !isAiLoading && (
+                          {canRunAi && analysis && !isAiLoading && (
                             <button
                               type="button"
                               onClick={() => handleToggleWhyItMatters(article, true)}
@@ -444,6 +493,45 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                             </button>
                           )}
                         </div>
+
+                        {confirmAiId === article.articleId && !isAiLoading && (
+                          <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-[#6558F5]/30 bg-[#F5F4FF] px-3 py-2.5 text-xs text-[#182235]">
+                            <div>
+                              <strong>
+                                {confirmForceRefresh
+                                  ? 'Re-run AI analysis for this article?'
+                                  : 'Generate AI analysis for this article?'}
+                              </strong>
+                              <span className="ml-1.5 text-[#475569]">
+                                Uses 1 daily workspace AI request.
+                                {effectiveUsage
+                                  ? ` (${effectiveUsage.requestsToday}/${effectiveUsage.maxDailyRequests} used today)`
+                                  : ''}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setConfirmAiId(null);
+                                  setConfirmForceRefresh(false);
+                                  if (!analysis) setExpandedAiId(null);
+                                }}
+                                className="rounded-md border border-[#E5EAF2] bg-white px-2.5 py-1 font-medium text-[#334155] hover:bg-slate-50"
+                              >
+                                Cancel
+                              </button>
+                              <button
+                                type="button"
+                                disabled={Boolean(effectiveUsage?.budgetExceeded)}
+                                onClick={() => runArticleAnalysis(article, confirmForceRefresh)}
+                                className="rounded-md bg-[#6558F5] px-2.5 py-1 font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                              >
+                                Run Analysis
+                              </button>
+                            </div>
+                          </div>
+                        )}
 
                         {isAiLoading && (
                           <div className="flex items-center gap-2 py-3 text-xs text-[#64748B]">

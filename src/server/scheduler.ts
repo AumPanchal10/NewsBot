@@ -1,6 +1,7 @@
 import { buildDailyDigest } from './digestBuilder.ts';
 import { getServerEmailCapabilities, sendEmailViaServerProvider } from './emailDelivery.ts';
 import { runCollectionPipeline } from './pipeline.ts';
+import { resolveSafeAppBaseUrl } from './security.ts';
 import {
   INSTANCE_ID,
   loadDatabase,
@@ -258,7 +259,22 @@ export async function runSchedulerTick(now = new Date()): Promise<void> {
 
         const recipient = refreshedWs.settings.recipientEmail?.trim();
         if (recipient && emailCaps.anyConfigured && refreshedWs.settings.emailDeliveryProvider !== 'gmail') {
-          const appUrl = process.env.APP_URL || 'http://localhost:3000';
+          let appUrl: string;
+          try {
+            appUrl = resolveSafeAppBaseUrl();
+          } catch (err) {
+            finalEmailStatus = 'Failed';
+            finalDeliveryStatus = 'failed';
+            lastError =
+              err instanceof Error
+                ? err.message
+                : 'APP_URL must be configured in production for scheduled digest links.';
+            if (refreshedWs.logs.length > 0) {
+              refreshedWs.logs[0].emailStatus = 'Failed';
+              refreshedWs.logs[0].errorDetails = refreshedWs.logs[0].errorDetails || lastError;
+            }
+            return;
+          }
           const digest = buildDailyDigest(refreshedWs.archive, refreshedWs.settings, appUrl);
           digestFingerprint = digest.fingerprint;
 

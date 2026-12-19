@@ -519,3 +519,53 @@ export function escapeHtml(value: string): string {
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
 }
+
+export class AppUrlConfigError extends Error {
+  statusCode = 503;
+  constructor(message: string) {
+    super(message);
+    this.name = 'AppUrlConfigError';
+  }
+}
+
+/**
+ * Resolves the trusted application base URL for links in emails, password resets,
+ * and digests. In production, APP_URL is mandatory so untrusted Host headers can
+ * never influence outbound links.
+ */
+export function resolveSafeAppBaseUrl(options: {
+  configuredAppUrl?: string;
+  nodeEnv?: string;
+  reqHost?: string;
+  reqProtocol?: string;
+} = {}): string {
+  const configured = (options.configuredAppUrl ?? process.env.APP_URL ?? '').trim();
+  const nodeEnv = options.nodeEnv ?? process.env.NODE_ENV;
+  const isProd = nodeEnv === 'production';
+
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // fall through to validation error
+    }
+    if (isProd) {
+      throw new AppUrlConfigError(
+        'APP_URL must be configured as a valid HTTP or HTTPS origin in production.'
+      );
+    }
+  } else if (isProd) {
+    throw new AppUrlConfigError(
+      'APP_URL must be configured in production before generating application links.'
+    );
+  }
+
+  const rawHost = String(options.reqHost || 'localhost:3000').trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost:3000';
+  const proto = options.reqProtocol === 'https' ? 'https' : 'http';
+  return `${proto}://${safeHost}`;
+}
+

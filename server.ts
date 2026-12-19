@@ -16,9 +16,11 @@ import { validateFeedEndpoint } from './src/server/feedEngine.ts';
 import { isCollectionLocked, runCollectionPipeline, runSystemHealthCheck } from './src/server/pipeline.ts';
 import { computeNextScheduledRunDisplay, startDailyScheduler } from './src/server/scheduler.ts';
 import {
+  AppUrlConfigError,
   escapeHtml,
   isValidEmail,
   isValidTimezone,
+  resolveSafeAppBaseUrl,
   sanitizeHeaderValue,
   sanitizePlainText,
   validateExternalFeedUrl,
@@ -36,13 +38,16 @@ import {
 import {
   buildWorkspaceMemberViews,
   checkDurableRateLimit,
+  checkWorkspaceAiQuota,
   createWorkspaceRecord,
   findUserByEmail,
   findUserById,
   getUserWorkspaceSummaries,
+  getWorkspaceAiUsageSummary,
   linkUserMembershipAndEnsureWorkspace,
   loadDatabase,
   mutateDatabase,
+  recordWorkspaceAiUsage,
   resolveWorkspaceForSession,
   type AuthAccountRecord,
   type PersistentDatabase,
@@ -70,33 +75,31 @@ async function checkForgotRateLimit(key: string): Promise<boolean> {
   return checkRateLimit(`forgot:${key}`, 5, 15 * 60 * 1000);
 }
 
-function getSafeBaseUrl(
-  req: express.Request,
-  options: { strictProduction?: boolean } = {}
-): string {
-  const configured = process.env.APP_URL?.trim();
-  if (configured) {
-    try {
-      const parsed = new URL(configured);
-      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
-        return parsed.origin;
-      }
-    } catch {
-      // fall through
-    }
-    if (options.strictProduction && process.env.NODE_ENV === 'production') {
-      throw new Error('APP_URL must be configured as a valid HTTP/HTTPS origin in production.');
-    }
-  } else if (options.strictProduction && process.env.NODE_ENV === 'production') {
-    throw new Error(
-      'APP_URL is required in production before generating password-reset links.'
-    );
-  }
-  const rawHost = String(req.get('host') || 'localhost:3000').trim();
-  const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost:3000';
-  const proto = req.protocol === 'https' ? 'https' : 'http';
-  return `${proto}://${safeHost}`;
+function getSafeBaseUrl(req: express.Request): string {
+  return resolveSafeAppBaseUrl({
+    reqHost: req.get('host'),
+    reqProtocol: req.protocol,
+  });
 }
+
+// Deduplicate concurrent AI generation requests for the same article/workspace
+const inFlightArticleAnalyses = new Map<
+  string,
+  Promise<{
+    articleId: string;
+    aiAnalysis: Awaited<ReturnType<typeof analyzeArticleWithGemini>>['analysis'];
+    aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
+  }>
+>();
+
+const inFlightWeeklyBriefings = new Map<
+  string,
+  Promise<{
+    briefing: Awaited<ReturnType<typeof generateWeeklyBriefingWithGemini>>['briefing'];
+    briefings: NonNullable<WorkspaceRecord['weeklyBriefings']>;
+    aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
+  }>
+>();
 
 function extractBearerToken(req: express.Request): string | undefined {
   const header = req.headers.authorization;
@@ -185,6 +188,16 @@ const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
   assertSessionSecurityConfig();
+  if (process.env.NODE_ENV === 'production') {
+    console.warn(
+      '[Storage Boundary Notice] Rate limits, collection locks, and persistent data currently use local JSON storage (data/store.json). Before scaling horizontally across multiple stateless replicas, connect a distributed adapter (Firestore transactions or Redis).'
+    );
+    if (!process.env.APP_URL?.trim()) {
+      console.warn(
+        '[Config Notice] APP_URL is not set in production. Outbound password-reset and digest links will return HTTP 503 until APP_URL is configured.'
+      );
+    }
+  }
   const app = express();
   app.disable('x-powered-by');
   if (process.env.TRUST_PROXY_HOPS !== undefined) {
@@ -389,7 +402,7 @@ async function startServer() {
       }
 
       // Enforce configured APP_URL in production before mutating reset tokens
-      const appUrl = getSafeBaseUrl(req, { strictProduction: true });
+      const appUrl = getSafeBaseUrl(req);
       const emailCaps = getServerEmailCapabilities();
 
       const issued = await mutateDatabase((db) => {
@@ -432,9 +445,11 @@ async function startServer() {
           : 'If an account matches that Email ID, a password reset link was logged on the server. Ask your workspace admin or check server logs for the reset code.',
       });
     } catch (err) {
+      if (err instanceof AppUrlConfigError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
       const msg = err instanceof Error ? err.message : 'Unable to process reset request.';
-      const status = msg.includes('APP_URL') ? 503 : 500;
-      return res.status(status).json({ error: msg });
+      return res.status(500).json({ error: msg });
     }
   });
 
@@ -936,6 +951,7 @@ async function startServer() {
         workspaces: getUserWorkspaceSummaries(ctx.db, ctx.account),
         emailCapabilities: getServerEmailCapabilities(),
         geminiConfigured: isGeminiConfigured(),
+        aiUsage: getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load state.' });
@@ -1203,10 +1219,10 @@ async function startServer() {
     }
   });
 
-  // Selective AI analysis: "Why It Matters" + "Industry Impact" (cached per article)
+  // Selective AI analysis: "Why It Matters" + "Industry Impact" (Editor or Admin, cached per article)
   app.post('/api/articles/:articleId/analyze', async (req: AuthedRequest, res) => {
     try {
-      const ctx = await resolveContext(req, res);
+      const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
       const force = Boolean(req.body?.force);
@@ -1214,31 +1230,89 @@ async function startServer() {
       if (!article) {
         return res.status(404).json({ error: 'Article not found.' });
       }
+      const currentUsage = getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId);
       if (article.aiAnalysis && !force) {
-        return res.json({ articleId: article.articleId, cached: true, aiAnalysis: article.aiAnalysis });
-      }
-
-      const allowed = await checkRateLimit(
-        `ai-article:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
-        20,
-        15 * 60 * 1000
-      );
-      if (!allowed) {
-        return res.status(429).json({
-          error: 'Too many AI analysis requests right now. Please wait a few minutes and try again.',
+        return res.json({
+          articleId: article.articleId,
+          cached: true,
+          aiAnalysis: article.aiAnalysis,
+          aiUsage: currentUsage,
         });
       }
 
-      const aiAnalysis = await analyzeArticleWithGemini(article);
-      await mutateDatabase((db) => {
-        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
-        const target = ws?.archive.find((a) => a.articleId === article.articleId);
-        if (target) {
-          target.aiAnalysis = aiAnalysis;
-        }
-      });
+      const lockKey = `${ctx.workspace.workspaceId}:${article.articleId}`;
+      const existingFlight = inFlightArticleAnalyses.get(lockKey);
+      if (existingFlight) {
+        const joined = await existingFlight;
+        return res.json({
+          articleId: joined.articleId,
+          cached: true,
+          deduplicated: true,
+          aiAnalysis: joined.aiAnalysis,
+          aiUsage: joined.aiUsage || currentUsage,
+        });
+      }
 
-      return res.json({ articleId: article.articleId, cached: false, aiAnalysis });
+      const quota = checkWorkspaceAiQuota(ctx.workspace, ctx.account.userId);
+      if (!quota.allowed) {
+        return res.status(429).json({ error: quota.reason, aiUsage: quota.summary });
+      }
+
+      const userAllowed = await checkRateLimit(
+        `ai-article-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
+        12,
+        15 * 60 * 1000
+      );
+      if (!userAllowed) {
+        return res.status(429).json({
+          error: 'Too many AI analysis requests from your account right now. Please wait a few minutes.',
+          aiUsage: quota.summary,
+        });
+      }
+
+      const wsAllowed = await checkRateLimit(
+        `ai-article-ws:${ctx.workspace.workspaceId}`,
+        25,
+        15 * 60 * 1000
+      );
+      if (!wsAllowed) {
+        return res.status(429).json({
+          error: 'Workspace AI analysis rate limit reached temporarily. Please wait a few minutes.',
+          aiUsage: quota.summary,
+        });
+      }
+
+      const work = (async () => {
+        const { analysis, usage } = await analyzeArticleWithGemini(article);
+        await mutateDatabase((db) => {
+          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+          const target = ws?.archive.find((a) => a.articleId === article.articleId);
+          if (target) {
+            target.aiAnalysis = analysis;
+          }
+        });
+        const updatedUsage = await recordWorkspaceAiUsage(
+          ctx.workspace.workspaceId,
+          ctx.account.userId,
+          usage
+        );
+        return { articleId: article.articleId, aiAnalysis: analysis, aiUsage: updatedUsage };
+      })();
+
+      inFlightArticleAnalyses.set(lockKey, work);
+      try {
+        const result = await work;
+        return res.json({
+          articleId: result.articleId,
+          cached: false,
+          aiAnalysis: result.aiAnalysis,
+          aiUsage: result.aiUsage || currentUsage,
+        });
+      } finally {
+        if (inFlightArticleAnalyses.get(lockKey) === work) {
+          inFlightArticleAnalyses.delete(lockKey);
+        }
+      }
     } catch (err) {
       if (err instanceof AiInsightError) {
         return res.status(err.statusCode).json({ error: err.message });
@@ -1256,6 +1330,7 @@ async function startServer() {
     return res.json({
       briefings: ctx.workspace.weeklyBriefings || [],
       geminiConfigured: isGeminiConfigured(),
+      aiUsage: getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId),
     });
   });
 
@@ -1265,6 +1340,30 @@ async function startServer() {
       const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
+      const lockKey = ctx.workspace.workspaceId;
+      if (inFlightWeeklyBriefings.has(lockKey)) {
+        return res.status(409).json({
+          error: 'A weekly briefing is already being generated for this workspace. Please wait a moment.',
+        });
+      }
+
+      const quota = checkWorkspaceAiQuota(ctx.workspace, ctx.account.userId);
+      if (!quota.allowed) {
+        return res.status(429).json({ error: quota.reason, aiUsage: quota.summary });
+      }
+
+      const userAllowed = await checkRateLimit(
+        `ai-weekly-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
+        4,
+        15 * 60 * 1000
+      );
+      if (!userAllowed) {
+        return res.status(429).json({
+          error: 'Weekly briefing generation limit reached for your account. Please try again shortly.',
+          aiUsage: quota.summary,
+        });
+      }
+
       const allowed = await checkRateLimit(
         `ai-weekly:${ctx.workspace.workspaceId}`,
         6,
@@ -1273,6 +1372,7 @@ async function startServer() {
       if (!allowed) {
         return res.status(429).json({
           error: 'Weekly briefing generation limit reached temporarily. Please try again in a few minutes.',
+          aiUsage: quota.summary,
         });
       }
 
@@ -1294,17 +1394,37 @@ async function startServer() {
       });
       const periodLabel = `${startLabel} – ${endLabel}`;
 
-      const briefing = await generateWeeklyBriefingWithGemini(pool, periodLabel);
-      const savedBriefings = await mutateDatabase((db) => {
-        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
-        if (!ws) return [];
-        if (!Array.isArray(ws.weeklyBriefings)) ws.weeklyBriefings = [];
-        ws.weeklyBriefings.unshift(briefing);
-        ws.weeklyBriefings = ws.weeklyBriefings.slice(0, 10);
-        return [...ws.weeklyBriefings];
-      });
+      const work = (async () => {
+        const { briefing, usage } = await generateWeeklyBriefingWithGemini(pool, periodLabel);
+        const savedBriefings = await mutateDatabase((db) => {
+          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+          if (!ws) return [];
+          if (!Array.isArray(ws.weeklyBriefings)) ws.weeklyBriefings = [];
+          ws.weeklyBriefings.unshift(briefing);
+          ws.weeklyBriefings = ws.weeklyBriefings.slice(0, 10);
+          return [...ws.weeklyBriefings];
+        });
+        const updatedUsage = await recordWorkspaceAiUsage(
+          ctx.workspace.workspaceId,
+          ctx.account.userId,
+          usage
+        );
+        return { briefing, briefings: savedBriefings, aiUsage: updatedUsage };
+      })();
 
-      return res.status(201).json({ briefing, briefings: savedBriefings });
+      inFlightWeeklyBriefings.set(lockKey, work);
+      try {
+        const result = await work;
+        return res.status(201).json({
+          briefing: result.briefing,
+          briefings: result.briefings,
+          aiUsage: result.aiUsage || quota.summary,
+        });
+      } finally {
+        if (inFlightWeeklyBriefings.get(lockKey) === work) {
+          inFlightWeeklyBriefings.delete(lockKey);
+        }
+      }
     } catch (err) {
       if (err instanceof AiInsightError) {
         return res.status(err.statusCode).json({ error: err.message });
@@ -1490,7 +1610,10 @@ async function startServer() {
       const payload = buildDailyDigest(ctx.workspace.archive, ctx.workspace.settings, dashboardUrl);
       res.json(payload);
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate digest.' });
+      if (err instanceof AppUrlConfigError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to generate digest.' });
     }
   });
 
@@ -1566,6 +1689,9 @@ async function startServer() {
         settings: updatedSettings,
       });
     } catch (err) {
+      if (err instanceof AppUrlConfigError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Server email send failed.' });
     }
   });
