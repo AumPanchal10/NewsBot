@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "UserPublicProfile": {
+      "title": "User Public Profile",
+      "description": "Public-safe user identity card without PII.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "createdAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "User Private Info",
+      "description": "Owner-isolated PII such as email and account preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "updatedAt"]
+    },
+    "Workspace": {
+      "title": "Workspace",
+      "description": "Multi-user intelligence workspace with schedule and configuration summary.",
+      "type": "object",
+      "properties": {
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "recipientEmail": { "type": "string", "maxLength": 160 },
+        "timezone": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "deliveryHour": { "type": "integer" },
+        "setupCompleted": { "type": "boolean" },
+        "automationActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "workspaceId",
+        "name",
+        "ownerId",
+        "recipientEmail",
+        "timezone",
+        "deliveryHour",
+        "setupCompleted",
+        "automationActive",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceMember": {
+      "title": "Workspace Member",
+      "description": "Role-based membership record inside a workspace.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "minLength": 5, "maxLength": 160 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "role": { "type": "string", "enum": ["admin", "editor", "viewer"] },
+        "addedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "workspaceId", "email", "displayName", "role", "addedAt"]
+    },
+    "WorkspaceArticle": {
+      "title": "Workspace Article",
+      "description": "Synced intelligence briefing article scoped to a workspace.",
+      "type": "object",
+      "properties": {
+        "articleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "headline": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "publisher": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "primaryCategory": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "articleUrl": { "type": "string", "minLength": 8, "maxLength": 500 },
+        "priority": { "type": "string", "enum": ["HIGH PRIORITY", "MEDIUM PRIORITY", "LOW PRIORITY"] },
+        "mediaRelevanceScore": { "type": "integer" },
+        "publicationDate": { "type": "string", "minLength": 4, "maxLength": 64 },
+        "savedByUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "articleId",
+        "workspaceId",
+        "headline",
+        "publisher",
+        "primaryCategory",
+        "articleUrl",
+        "priority",
+        "mediaRelevanceScore",
+        "publicationDate",
+        "savedByUid",
+        "createdAt"
+      ]
+    },
+    "WorkspaceInsight": {
+      "title": "Workspace Insight",
+      "description": "Curated team insight and session notes for weekly discussions.",
+      "type": "object",
+      "properties": {
+        "insightId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "workspaceId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "articleId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "headline": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "publisher": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "primaryCategory": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "articleUrl": { "type": "string", "minLength": 8, "maxLength": 500 },
+        "sessionNote": { "type": "string", "maxLength": 400 },
+        "authorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": [
+        "insightId",
+        "workspaceId",
+        "articleId",
+        "headline",
+        "publisher",
+        "primaryCategory",
+        "articleUrl",
+        "sessionNote",
+        "authorUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserPublicProfile" },
+      "description": "Public-safe user profile documents."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner-isolated PII documents."
+    },
+    "/workspaces/{workspaceId}": {
+      "schema": { "$ref": "#/entities/Workspace" },
+      "description": "Multi-user intelligence workspaces."
+    },
+    "/workspaces/{workspaceId}/members/{memberUid}": {
+      "schema": { "$ref": "#/entities/WorkspaceMember" },
+      "description": "Workspace member roles and identities."
+    },
+    "/workspaces/{workspaceId}/articles/{articleId}": {
+      "schema": { "$ref": "#/entities/WorkspaceArticle" },
+      "description": "Workspace-scoped intelligence articles."
+    },
+    "/workspaces/{workspaceId}/insights/{insightId}": {
+      "schema": { "$ref": "#/entities/WorkspaceInsight" },
+      "description": "Workspace-scoped curated weekly insights."
+    }
+  }
+}

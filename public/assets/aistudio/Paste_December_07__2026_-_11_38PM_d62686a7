@@ -1,0 +1,1775 @@
+# MASTER PROMPT — AI INTELLIGENCE DAILY
+## Global AI News, Research & Media Technology Intelligence Automation Platform
+
+---
+
+# 1. ROLE AND OBJECTIVE
+
+Act as a Principal Software Architect, Senior Google Apps Script Engineer, Full-Stack Developer, Data Automation Engineer, News Intelligence Researcher and Premium UI/UX Designer.
+
+Your responsibility is to design and build a complete, production-quality application called:
+
+**AI INTELLIGENCE DAILY**
+
+Tagline: Global AI Research, News & Media Technology Intelligence.
+
+This is not a simple RSS reader, newsletter generator or basic news aggregation script.
+
+It must be a modular, automated AI industry intelligence platform that discovers, collects, organizes, classifies, deduplicates, archives and distributes important developments from across the global artificial intelligence ecosystem.
+
+The application will be used by a software engineer working in the Media & Entertainment technology domain at LTIMindtree. It will serve as a continuous research and intelligence system for three weekly AI brainstorming and technical discussion sessions.
+
+The platform must cover:
+
+1. AI companies and research laboratories.
+2. Academic research and scientific discoveries.
+3. Global technology and business news.
+4. Media & Entertainment developments.
+5. AI products, developer tools and open-source innovations.
+
+The application must automatically collect new developments from these categories and send a professionally formatted daily intelligence email.
+
+The application must also provide an elegant dashboard for managing sources, configuring preferences, previewing emails, monitoring automation executions and browsing previously collected news.
+
+---
+
+# 2. NON-NEGOTIABLE REQUIREMENTS
+
+Follow these requirements throughout the project.
+
+### Cost requirements
+
+The entire application must be designed around zero recurring software expenditure.
+
+Use:
+
+- Google Apps Script for backend execution and scheduling.
+- Google Sheets for database and archival storage.
+- Gmail / Google Apps Script Mail service for email delivery.
+- Publicly accessible RSS and Atom feeds for news collection.
+- Google News RSS for discovery across different publishers.
+- Public arXiv endpoints for academic research.
+- Apps Script HTML Service for the web dashboard.
+- Google Apps Script time-driven triggers for automatic execution.
+
+Do not use:
+
+- Paid APIs.
+- OpenAI API.
+- Paid Gemini API usage.
+- Paid Claude API.
+- Paid third-party automation platforms.
+- Paid hosting.
+- Firebase billing-dependent services.
+- Subscription-based RSS aggregation services.
+- Paid vector databases.
+- Services requiring a credit card for continued operation.
+
+Google AI Studio must be used as the development and code-generation environment, not as a runtime dependency.
+
+Do not require a Gemini API key for the deployed application.
+
+Do not assume all Google services are unconditionally free forever. Document applicable quotas, limitations, possible service changes and fallback approaches. Do not silently introduce paid dependencies.
+
+### Technical requirements
+
+- Use Google Apps Script V8 runtime.
+- Use modular JavaScript files.
+- Use HTML, CSS and vanilla JavaScript for the dashboard.
+- Use Google Sheets as the persistence layer.
+- Use Script Properties for application settings and lightweight state.
+- Use LockService where required to prevent concurrent executions.
+- Use CacheService where caching provides measurable value.
+- Use structured logging and error handling.
+- Validate all user settings.
+- Validate RSS responses before processing.
+- Do not scrape login-protected or paywalled websites.
+- Do not bypass robots restrictions.
+- Do not invent RSS endpoints.
+- Maintain original article URLs and publication dates.
+- Never silently discard source failures.
+
+### File organization requirements
+
+DO NOT build this project inside one massive Code.gs file.
+
+Every module must be separated into its own file, with a clearly defined responsibility.
+
+Produce the complete source code for every file.
+
+Do not use pseudo-code, TODO placeholders, incomplete functions or imaginary library imports in the production implementation.
+
+---
+
+# 3. APPLICATION ARCHITECTURE
+
+Use this exact primary architecture:
+
+News Sources
+    |
+    v
+RSS / Atom / Public Research Endpoints
+    |
+    v
+Feed Discovery and Validation
+    |
+    v
+Feed Fetching Engine
+    |
+    v
+RSS / Atom Parsing
+    |
+    v
+Article Normalization
+    |
+    v
+Deduplication Engine
+    |
+    v
+Category Classification
+    |
+    v
+Relevance and Priority Scoring
+    |
+    v
+News Archive in Google Sheets
+    |
+    v
+Digest Generation Engine
+    |
+    v
+Professional HTML Email
+    |
+    v
+Recipient Gmail Inbox
+
+The dashboard must communicate with the backend through google.script.run.
+
+Use Google Apps Script HTML Service for the user interface.
+
+Use a server-side MVC/service-oriented architecture:
+
+- UI layer: HTML, CSS and JavaScript.
+- Controller layer: Dashboard and setup functions.
+- Service layer: Collection, categorization, deduplication, scheduling and delivery.
+- Repository layer: Spreadsheet data access.
+- Configuration layer: Source definitions, application settings and category configuration.
+
+Maintain clear separation of responsibilities.
+
+Avoid unnecessary abstractions, but make the system easy to extend.
+
+---
+
+# 4. REQUIRED PROJECT FOLDER STRUCTURE
+
+Create a maintainable local project structure.
+
+Use this as the target structure:
+
+AI-INTELLIGENCE-DAILY/
+│
+├── README.md
+├── appsscript.json
+├── .clasp.json.example
+├── .claspignore
+├── .gitignore
+│
+├── docs/
+│   ├── ARCHITECTURE.md
+│   ├── SOURCE_CATALOG.md
+│   ├── SETUP_GUIDE.md
+│   ├── DEPLOYMENT_GUIDE.md
+│   ├── FREE_TIER_LIMITATIONS.md
+│   ├── SECURITY.md
+│   └── TROUBLESHOOTING.md
+│
+├── src/
+│   │
+│   ├── Main.gs
+│   ├── Config.gs
+│   ├── SetupService.gs
+│   ├── SettingsService.gs
+│   ├── SourceRegistry.gs
+│   ├── FeedDiscoveryService.gs
+│   ├── FeedValidationService.gs
+│   ├── FeedFetcher.gs
+│   ├── RssParser.gs
+│   ├── ArticleNormalizer.gs
+│   ├── CategorizationService.gs
+│   ├── RelevanceScoringService.gs
+│   ├── DeduplicationService.gs
+│   ├── ArchiveRepository.gs
+│   ├── DigestService.gs
+│   ├── EmailService.gs
+│   ├── SchedulerService.gs
+│   ├── LoggingService.gs
+│   ├── HealthCheckService.gs
+│   ├── DashboardController.gs
+│   ├── SecurityService.gs
+│   └── Utils.gs
+│
+├── ui/
+│   │
+│   ├── Index.html
+│   ├── Styles.html
+│   ├── App.html
+│   ├── Components.html
+│   ├── SetupWizard.html
+│   ├── Dashboard.html
+│   ├── Sources.html
+│   ├── Categories.html
+│   ├── DigestPreview.html
+│   ├── NewsArchive.html
+│   ├── ExecutionLogs.html
+│   └── Settings.html
+│
+└── tests/
+    ├── TEST_PLAN.md
+    └── TestFunctions.gs
+
+Important implementation considerations:
+
+1. Google Apps Script projects contain individually maintained .gs and .html files. Where the Apps Script editor does not represent nested directories, maintain the local repository structure using clasp and a clear file-mapping convention.
+2. Do not put frontend code inside backend files.
+3. Do not put business logic inside HTML.
+4. Do not repeat configuration in multiple files.
+5. Shared utilities must remain in Utils.gs.
+6. All configuration values must be centrally managed through Config.gs and SettingsService.gs.
+7. Each service must expose clearly named functions.
+8. Google Apps Script uses a shared server-side runtime. Avoid unsupported ES module imports and Node.js-specific dependencies. Use self-contained functions or namespace-based modules compatible with Apps Script V8.
+9. Ensure the project can be synchronized and deployed using clasp.
+10. Generate each file separately and provide the complete contents.
+
+---
+
+# 5. NEWS SOURCE DISCOVERY AND INTEGRATION
+
+This is one of the most important parts of the application.
+
+The application must cover five major source groups.
+
+Do not simply hard-code a few RSS feeds. Implement a source registry that validates every configured endpoint and manages its operational status.
+
+Use a hybrid news discovery model:
+
+A. Direct official RSS / Atom feeds.
+B. Google News RSS search feeds.
+C. Public research endpoints.
+D. Approved public developer and product discovery sources.
+
+Google News RSS format:
+
+https://news.google.com/rss/search?q=QUERY&hl=en-IN&gl=IN&ceid=IN:en
+
+Use regional editions where suitable.
+
+Support at least:
+
+- United States: en-US / US.
+- United Kingdom: en-GB / GB.
+- India: en-IN / IN.
+- Canada: en-CA / CA.
+- Australia: en-AU / AU.
+- Worldwide English-language discovery.
+
+Treat worldwide coverage as broad English-language coverage, not exhaustive coverage of every country's native-language news.
+
+Provide region filters in the dashboard.
+
+## CATEGORY A — AI COMPANIES AND RESEARCH LABORATORIES
+
+Discover and monitor official announcements, product launches, model releases, research updates and engineering developments from:
+
+1. OpenAI
+   https://openai.com/news/
+
+2. Google DeepMind
+   https://deepmind.google/discover/blog/
+
+3. Google Research
+   https://research.google/
+
+4. Anthropic
+   https://www.anthropic.com/news
+
+5. Meta AI
+   https://ai.meta.com/blog/
+
+6. NVIDIA
+   https://blogs.nvidia.com/
+
+7. Hugging Face
+   https://huggingface.co/blog
+
+Topics to monitor:
+
+- New foundation models.
+- LLM releases.
+- Model architecture improvements.
+- Agentic AI.
+- Multimodal AI.
+- AI coding systems.
+- Text-to-image generation.
+- Text-to-video generation.
+- Speech and audio models.
+- Robotics and physical AI.
+- AI inference technologies.
+- Open-weight models.
+- Enterprise AI.
+- AI safety and evaluation.
+
+Prioritize original company announcements over articles repeating the same announcement.
+
+## CATEGORY B — ACADEMIC RESEARCH AND SCIENTIFIC DISCOVERIES
+
+Monitor:
+
+1. arXiv
+   https://arxiv.org/
+
+2. Papers with Code
+   https://paperswithcode.com/
+
+3. MIT CSAIL
+   https://www.csail.mit.edu/
+
+4. Stanford Human-Centered AI
+   https://hai.stanford.edu/
+
+5. Google Research
+   https://research.google/
+
+Use the public arXiv API where appropriate:
+
+https://export.arxiv.org/api/query
+
+Configure research categories and queries for:
+
+- cs.AI — Artificial Intelligence.
+- cs.CL — Computation and Language.
+- cs.CV — Computer Vision.
+- cs.LG — Machine Learning.
+- cs.MM — Multimedia.
+
+Collect:
+
+- Paper title.
+- Authors.
+- Submission/publication date.
+- Abstract.
+- Research category.
+- Paper URL.
+- Source.
+
+Add research relevance scoring.
+
+Prioritize research involving:
+
+- Agentic AI.
+- Large Language Models.
+- Multimodal models.
+- Video understanding.
+- Video generation.
+- Audio generation.
+- Speech recognition.
+- Computer vision.
+- Recommendation systems.
+- AI evaluation.
+- AI safety.
+- AI infrastructure.
+
+Do not present an academic preprint as a peer-reviewed or commercially validated product.
+
+## CATEGORY C — GLOBAL TECHNOLOGY AND BUSINESS NEWS
+
+Monitor technology and business reporting from:
+
+1. Reuters Technology
+   https://www.reuters.com/technology/
+
+2. MIT Technology Review
+   https://www.technologyreview.com/
+
+3. TechCrunch AI
+   https://techcrunch.com/category/artificial-intelligence/
+
+4. VentureBeat
+   https://venturebeat.com/category/ai/
+
+5. The Verge AI
+   https://www.theverge.com/ai-artificial-intelligence
+
+Discover developments involving:
+
+- AI company acquisitions.
+- Investments and funding.
+- New technology partnerships.
+- Major product announcements.
+- Competition among AI companies.
+- Global AI infrastructure.
+- Government AI initiatives.
+- AI policy and regulation.
+- Copyright and intellectual property.
+- Enterprise AI adoption.
+- AI-related cybersecurity and privacy.
+- AI industry trends.
+
+Maintain a balance between industry news, technical developments and business developments.
+
+## CATEGORY D — MEDIA AND ENTERTAINMENT AI
+
+This category must have special priority because the application supports research in the Media & Entertainment domain.
+
+Monitor:
+
+1. Variety
+   https://variety.com/
+
+2. The Hollywood Reporter
+   https://www.hollywoodreporter.com/
+
+3. Deadline
+   https://deadline.com/
+
+4. IBC
+   https://www.ibc.org/
+
+5. Gracenote
+   https://www.gracenote.com/
+
+6. NVIDIA developer and technology announcements
+   https://blogs.nvidia.com/
+
+Track:
+
+- AI-generated films.
+- Generative video.
+- AI animation.
+- AI-assisted filmmaking.
+- AI-powered video editing.
+- AI dubbing.
+- Voice synthesis.
+- Multilingual localization.
+- Automatic subtitle generation.
+- Content metadata extraction.
+- Content tagging.
+- Video understanding.
+- Scene detection.
+- Digital characters.
+- Virtual actors.
+- Streaming personalization.
+- OTT recommendation engines.
+- AI-powered media operations.
+- Advertisement generation.
+- Audience intelligence.
+- Content moderation.
+- Media archiving.
+- Copyright and digital likeness rights.
+- AI in sports broadcasting.
+
+Add dedicated subcategories:
+
+D1. Film and television production.
+D2. Video and image generation.
+D3. Streaming and OTT.
+D4. Content discovery and recommendation.
+D5. Audio, dubbing and localization.
+D6. Digital identity and copyright.
+D7. Media analytics and advertising.
+D8. Broadcasting and media infrastructure.
+
+Make Media & Entertainment relevance visible throughout the dashboard and email.
+
+## CATEGORY E — AI PRODUCTS, TOOLS AND DEVELOPER ECOSYSTEM
+
+Monitor new AI products, software tools, open-source repositories and practical innovations from:
+
+1. Product Hunt
+   https://www.producthunt.com/
+
+2. Hugging Face
+   https://huggingface.co/
+
+3. GitHub Trending
+   https://github.com/trending
+
+4. FutureTools
+   https://www.futuretools.io/
+
+5. There's An AI For That
+   https://theresanaiforthat.com/
+
+6. Open-source developer framework announcements.
+
+Collect developments involving:
+
+- New AI applications.
+- New AI agents.
+- Agent frameworks.
+- MCP servers.
+- Open-source LLMs.
+- Open-source video models.
+- AI developer tools.
+- AI coding agents.
+- AI workflow automation.
+- RAG frameworks.
+- Vector database technologies.
+- Model benchmarking tools.
+- AI testing and evaluation tools.
+- AI research implementations.
+- GitHub repositories with significant AI development activity.
+
+Do not depend on API keys or paid access for product discovery.
+
+Where a platform does not offer a reliable public feed or endpoint, use Google News RSS or an official public announcement feed as a fallback.
+
+Do not scrape protected websites or assume an API exists.
+
+---
+
+# 6. SOURCE REGISTRY AND SOURCE VALIDATION
+
+Implement a dynamic source management system.
+
+Create a Google Sheets tab called:
+
+SOURCE_REGISTRY
+
+Columns:
+
+- Source ID.
+- Source Name.
+- Source Group.
+- Category.
+- Website URL.
+- RSS / Atom / API Endpoint.
+- Region.
+- Language.
+- Source Tier.
+- Active Status.
+- Last Checked.
+- Last Successful Fetch.
+- Last HTTP Status.
+- Articles Discovered.
+- Validation Status.
+- Error Details.
+
+Use three source credibility tiers:
+
+Tier 1: Official announcements, original research and first-party documentation.
+
+Tier 2: Reputable journalism and specialized industry reporting.
+
+Tier 3: Community discovery, product directories and developer discussions.
+
+Rules:
+
+1. Validate that every endpoint is accessible.
+2. Confirm that its response can actually be parsed.
+3. Identify RSS, Atom or supported public API format.
+4. Never fabricate a working feed URL.
+5. When a direct feed does not exist, register an appropriate Google News discovery query.
+6. Show the validation status in the dashboard.
+7. Record errors and retry failures intelligently.
+8. Allow users to enable and disable sources.
+9. Allow users to add custom RSS feeds.
+10. Provide a manual Validate Source button.
+11. Maintain the original publisher attribution.
+12. Preserve the source link rather than replacing it with an unrelated redirect.
+
+Use sensible request timeouts, response size limits and retries with backoff.
+
+Restrict custom feed endpoints to approved HTTPS URLs and validate inputs to reduce security risks.
+
+---
+
+# 7. NEWS COLLECTION ENGINE
+
+Create a robust automated collection pipeline.
+
+Requirements:
+
+- Collect stories from all active source groups.
+- Support RSS and Atom.
+- Support arXiv public research endpoints.
+- Normalize publication dates into a consistent format.
+- Preserve source attribution.
+- Extract headline, original URL, description and publisher information.
+- Reject invalid records.
+- Avoid storing articles without a valid headline or URL.
+- Apply a configurable lookback window, defaulting to the last 24 hours.
+- Handle missing publication dates transparently.
+- Record feed-level execution results.
+- Process partial feed failures without stopping the entire collection process.
+
+Default settings:
+
+Lookback: 24 hours.
+Maximum articles in daily email: 30.
+Default language: English.
+Default region: Global English-language coverage.
+Collection frequency: Daily.
+Email delivery: Daily.
+
+Make all these settings configurable.
+
+Do not collect the entire contents of paywalled articles.
+
+Use source-provided descriptions and public abstracts.
+
+---
+
+# 8. DEDUPLICATION ENGINE
+
+This is essential because the same announcement may appear in Reuters, TechCrunch, The Verge and several other sources.
+
+Implement a robust deduplication strategy using:
+
+1. Canonical URL matching.
+2. Tracking parameter removal.
+3. Normalized headline matching.
+4. Title similarity.
+5. Publication-date proximity.
+6. Source attribution preservation.
+
+When duplicate articles are found:
+
+- Retain the most authoritative original source where appropriate.
+- Preserve additional credible coverage links.
+- Do not discard significantly different reporting just because the subject is similar.
+- Track how many duplicate records were merged.
+
+Store a unique article identifier.
+
+Prevent previously archived articles from appearing repeatedly in daily emails.
+
+---
+
+# 9. AUTOMATIC CATEGORY CLASSIFICATION
+
+Every collected article should be classified.
+
+Use transparent keyword/rule-based classification so the initial system does not require a paid AI API.
+
+Supported primary categories:
+
+1. AI Companies & Labs.
+2. AI Research & Academia.
+3. Global AI & Technology News.
+4. Media & Entertainment AI.
+5. AI Products & Developer Tools.
+
+Supported secondary tags:
+
+- Generative AI.
+- Agentic AI.
+- LLM.
+- Multimodal AI.
+- Machine Learning.
+- Deep Learning.
+- Computer Vision.
+- Video Generation.
+- Audio AI.
+- Robotics.
+- AI Infrastructure.
+- AI Safety.
+- AI Regulation.
+- Enterprise AI.
+- Open Source.
+- RAG.
+- MCP.
+- Streaming.
+- OTT.
+- Dubbing.
+- Localization.
+- Content Discovery.
+- Recommendation Systems.
+- Media Analytics.
+- Advertising.
+- Copyright.
+
+A single article may have one primary category and multiple relevant secondary tags.
+
+Add a manual recategorization option in the dashboard.
+
+Never claim that rule-based classifications are AI-generated.
+
+---
+
+# 10. ARTICLE RELEVANCE AND IMPORTANCE SCORING
+
+Implement a transparent rule-based priority score.
+
+Consider:
+
+- Source credibility.
+- Recency.
+- Technical novelty.
+- Industry relevance.
+- Media & Entertainment relevance.
+- Potential enterprise applicability.
+- Research significance.
+
+Provide:
+
+HIGH PRIORITY
+MEDIUM PRIORITY
+LOW PRIORITY
+
+Display the reasons behind each score.
+
+Do not invent an article's significance or claim that a development is a breakthrough unless the source supports that conclusion.
+
+Create a separate Media Relevance score to help users quickly identify content related to their work domain.
+
+---
+
+# 11. GOOGLE SHEETS DATABASE DESIGN
+
+Automatically create a spreadsheet named:
+
+AI Intelligence Database
+
+Create the following tabs.
+
+### Tab 1 — NEWS_ARCHIVE
+
+Fields:
+
+Article ID.
+Date Collected.
+Publication Date.
+Primary Category.
+Secondary Tags.
+Headline.
+Publisher.
+Source Group.
+Source Tier.
+Description / Abstract.
+Article URL.
+Priority.
+Media Relevance Score.
+Duplicate Group ID.
+
+### Tab 2 — SOURCE_REGISTRY
+
+Store all feed configuration and health status.
+
+### Tab 3 — APP_SETTINGS
+
+Store non-sensitive configuration and preferences.
+
+### Tab 4 — EXECUTION_LOGS
+
+Store:
+
+- Execution ID.
+- Execution Start.
+- Execution End.
+- Execution Status.
+- Sources Attempted.
+- Successful Sources.
+- Failed Sources.
+- Articles Discovered.
+- Articles Accepted.
+- Duplicates Removed.
+- Email Status.
+- Error Details.
+
+### Tab 5 — CATEGORY_CONFIG
+
+Store primary categories, secondary tags, keyword rules and display configuration.
+
+### Tab 6 — WEEKLY_INSIGHTS
+
+Store the links and selected articles used for weekly research reviews.
+
+Implement headers, frozen rows, appropriate date formats and practical filtering.
+
+Prevent uncontrolled spreadsheet growth through configurable retention and archival policies.
+
+---
+
+# 12. AUTOMATIC DAILY EMAIL DIGEST
+
+Build a professional HTML email generation system.
+
+The email should look like an editorial intelligence briefing, not a basic automated notification.
+
+Email branding:
+
+AI INTELLIGENCE DAILY
+
+Subtitle:
+
+Global AI Research, Innovation & Media Technology Briefing.
+
+Email format:
+
+### HEADER
+
+- AI Intelligence Daily logo/wordmark.
+- Current date.
+- Coverage period.
+- Total new articles.
+- Source coverage summary.
+
+### SECTION 1 — TOP AI DEVELOPMENTS
+
+Highlight the most important global developments.
+
+Include headline, source, date, source description and article link.
+
+### SECTION 2 — AI COMPANIES AND LABS
+
+New model releases, company announcements and product launches.
+
+### SECTION 3 — RESEARCH AND DISCOVERIES
+
+New academic papers, scientific discoveries and technical research.
+
+### SECTION 4 — GLOBAL AI NEWS
+
+Technology, business, investments, competition, policy and regulation.
+
+### SECTION 5 — MEDIA AND ENTERTAINMENT AI
+
+Give this section special visual prominence.
+
+Include film, television, broadcasting, OTT, streaming, AI video, localization and content intelligence news.
+
+### SECTION 6 — AI TOOLS AND DEVELOPER INNOVATIONS
+
+Highlight new AI tools, open-source projects and frameworks.
+
+### SECTION 7 — RECOMMENDED DISCUSSION TOPICS
+
+Automatically select interesting developments and turn their subject matter into neutral brainstorming questions using rule-based templates.
+
+Examples:
+
+- How could this technology be applied in enterprise systems?
+- What problem does this new model solve?
+- Could this improve media content discovery?
+- What are the limitations?
+- What would a practical proof of concept look like?
+
+Do not present these template-generated questions as AI-generated analysis.
+
+### SECTION 8 — EMAIL FOOTER
+
+- Source attribution.
+- Coverage period.
+- Application name.
+- Link to the application dashboard.
+- Note that descriptions are sourced from publicly available feeds.
+- Encourage reading the original articles.
+
+Email requirements:
+
+- Responsive HTML.
+- Excellent readability.
+- Clear article hierarchy.
+- Working source links.
+- No unnecessary decorative elements.
+- Consistent category colors.
+- Mobile-friendly layout.
+- Proper text-only fallback.
+- Configurable article limit.
+
+If there are no new articles, use a configurable no-news behavior rather than sending an empty digest.
+
+---
+
+# 13. PREMIUM APPLICATION UI/UX DESIGN
+
+This is a major requirement.
+
+Design the interface as a premium editorial intelligence and analytics platform.
+
+It must look like a professionally designed SaaS intelligence product.
+
+Avoid the generic AI-generated dashboard appearance.
+
+Do not use excessive gradients, oversized cards, unnecessary icons or meaningless decorative charts.
+
+Design reference direction:
+
+A combination of:
+- Premium enterprise analytics dashboards.
+- Modern financial intelligence platforms.
+- Editorial newsrooms.
+- Professional research dashboards.
+- Clean product-management interfaces.
+
+## Design language
+
+Use a premium dark navigation sidebar combined with a clean light content canvas.
+
+### Color system
+
+Primary background:
+#F5F7FB
+
+Dark sidebar:
+#111827
+
+Deep navy:
+#0B1220
+
+Primary accent:
+#6558F5
+
+Secondary cyan:
+#21B8D5
+
+Success:
+#21A67A
+
+Warning:
+#F2AD46
+
+Danger:
+#DC5555
+
+Primary text:
+#182235
+
+Secondary text:
+#64748B
+
+Borders:
+#E5EAF2
+
+Use gradients sparingly, primarily for small visual accents or selected feature elements.
+
+Do not apply colorful gradients to every card.
+
+### Typography
+
+Use Inter or a system-font fallback.
+
+Typography hierarchy:
+
+- Dashboard heading: 26–30px.
+- Section heading: 18–22px.
+- Card heading: 14–16px.
+- Main body: 14–15px.
+- Metadata: 11–12px.
+- Large numerical metrics: 26–30px.
+
+Maintain comfortable line heights and whitespace.
+
+### Layout
+
+Desktop:
+
+- Fixed left navigation.
+- Compact top header.
+- Main responsive content area.
+- Consistent spacing system.
+- Structured card grid.
+
+Mobile:
+
+- Collapsible navigation.
+- Stacked cards.
+- Responsive tables.
+- Readable email-preview interface.
+- No horizontal overflow.
+
+### Animation and transitions
+
+Use subtle, premium interactions.
+
+- Page transitions: 180–240ms.
+- Button interactions: 150–200ms.
+- Card hover: subtle elevation and border transition.
+- Sidebar expansion: smooth 200ms transition.
+- Dialogs: gentle fade and scale.
+- Loading states: skeleton loaders.
+- Navigation: active-state transition.
+- Toasts: slide-in and fade-out.
+- Charts: restrained entrance animations.
+
+Respect prefers-reduced-motion.
+
+Use appropriate focus states and keyboard accessibility.
+
+Use inline SVG icons or an implementation that does not rely on paid services or fragile third-party dependencies.
+
+---
+
+# 14. APPLICATION PAGES
+
+Build the following pages.
+
+## Page 1 — Dashboard
+
+Title: AI Intelligence Overview.
+
+Display:
+
+- Total articles collected today.
+- Global AI news count.
+- Research articles count.
+- Media & Entertainment AI news count.
+- New product announcements.
+- Active sources.
+- Source health.
+- Last automation execution.
+- Next scheduled delivery.
+- Recent important developments.
+- Category distribution.
+- Region distribution.
+- Media relevance distribution.
+
+Use real data from Google Sheets.
+
+Do not display invented metrics.
+
+Provide appropriate empty states before the first collection.
+
+Include buttons:
+
+- Run Collection Now.
+- Preview Daily Digest.
+- View All News.
+- Manage Sources.
+- Configure Automation.
+
+## Page 2 — Source Library
+
+Show sources grouped by A, B, C, D and E.
+
+Each source entry must show:
+
+- Name.
+- Website.
+- Category.
+- Country/region.
+- Active/inactive status.
+- Validation status.
+- Last successful fetch.
+- Articles collected.
+
+Actions:
+
+- Enable.
+- Disable.
+- Validate.
+- Edit.
+- Add custom RSS feed.
+
+Include filtering and search.
+
+## Page 3 — Categories
+
+Show the five main categories and secondary tags.
+
+Allow:
+
+- Enabling/disabling categories.
+- Changing category priorities.
+- Editing keyword rules.
+- Adding secondary tags.
+- Updating Media & Entertainment relevance rules.
+
+## Page 4 — Digest Preview
+
+Allow the user to preview the next email before delivery.
+
+Features:
+
+- Date and reporting period.
+- Category sections.
+- Headline previews.
+- Source details.
+- Article links.
+- Email preview.
+- Send Test Email.
+
+Use a layout that closely resembles the delivered Gmail message.
+
+## Page 5 — News Archive
+
+Provide a filterable news library.
+
+Filters:
+
+- Date.
+- Category.
+- Source.
+- Region.
+- Priority.
+- Media relevance.
+- Keywords.
+
+Provide:
+
+- Article cards or compact rows.
+- Headline.
+- Publisher.
+- Date.
+- Category.
+- Priority.
+- Open Original Article action.
+
+Use pagination or controlled loading.
+
+## Page 6 — Execution Logs
+
+Display:
+
+- Last successful run.
+- Failed runs.
+- Collection duration.
+- Sources processed.
+- Articles collected.
+- Duplicates removed.
+- Email delivery status.
+- Error messages.
+
+Provide a detailed execution view.
+
+## Page 7 — Settings
+
+Allow management of:
+
+- Recipient email.
+- Time zone.
+- Delivery time.
+- Collection lookback window.
+- Maximum articles.
+- Regional preferences.
+- Language.
+- Enabled categories.
+- No-news email behavior.
+- Archive retention.
+
+Include a Test Email button.
+
+## Page 8 — Setup Wizard
+
+The application must guide the user through initial configuration step by step.
+
+This is particularly important.
+
+---
+
+# 15. INITIAL SETUP WIZARD — STEP-BY-STEP
+
+Build a premium multi-step setup wizard with a visible progress indicator.
+
+The application should not start sending emails until setup is completed and the user explicitly activates automation.
+
+### STEP 1 — Welcome
+
+Display:
+
+Welcome to AI Intelligence Daily.
+
+Explain:
+
+This platform automatically discovers worldwide AI news and research, organizes important developments and delivers a daily intelligence report.
+
+Show the selected zero-recurring-cost architecture.
+
+Button: Get Started.
+
+### STEP 2 — Configure Google Services
+
+Explain the required services:
+
+- Google Apps Script.
+- Google Sheets.
+- Gmail.
+- Public RSS sources.
+
+Guide the user through:
+
+1. Google account authorization.
+2. Spreadsheet creation.
+3. Permissions review.
+4. Database connection check.
+
+Do not ask for Google account passwords.
+
+Use Google's authorization flow.
+
+Show connection status for each service.
+
+### STEP 3 — Select News Source Groups
+
+Display five selectable source groups:
+
+A. AI Companies & Labs.
+B. Academic Research & Discoveries.
+C. Global AI & Business News.
+D. Media & Entertainment AI.
+E. AI Products & Developer Tools.
+
+Allow enabling/disabling individual sources.
+
+Default all five categories to enabled.
+
+Provide source validation before continuing.
+
+### STEP 4 — Select News Preferences
+
+Allow the user to choose:
+
+- Worldwide coverage.
+- US.
+- UK.
+- India.
+- Canada.
+- Australia.
+- English-language coverage.
+
+Allow a multi-selection where supported.
+
+Select news categories and subcategories.
+
+Default lookback: 24 hours.
+
+Default email limit: 30 articles.
+
+### STEP 5 — Configure Time Zone
+
+Show a searchable time zone selector.
+
+Default:
+
+Asia/Kolkata
+
+Display:
+
+Timezone: Asia/Kolkata.
+Delivery time: 08:00 AM.
+
+Allow the user to change the timezone and delivery hour.
+
+Use the chosen timezone when creating the time-driven trigger.
+
+Document that delivery is approximate because time-driven triggers execute within a scheduling window.
+
+Validate the selected timezone.
+
+### STEP 6 — Configure Email
+
+Show a clear configuration form.
+
+Fields:
+
+Recipient Email Address.
+Confirm Recipient Email Address.
+
+Validate the email addresses.
+
+Provide an option to send a test email.
+
+Do not expose credentials or SMTP configuration.
+
+Use the authenticated Google account's permitted Apps Script email service for sending.
+
+Show:
+
+- Test email sent.
+- Delivery configuration status.
+- Error message if authorization or quota prevents sending.
+
+### STEP 7 — Test and Validate
+
+Run a complete system health check.
+
+Verify:
+
+- Spreadsheet created and accessible.
+- Required tabs exist.
+- Source endpoints validated.
+- At least one source returns valid data.
+- RSS parser works.
+- Category classification works.
+- Deduplication works.
+- Email configuration is valid.
+- Test email successfully submitted for delivery.
+- Timezone is configured.
+- Daily trigger can be created.
+
+Show each result individually.
+
+Do not report a test as successful without verifying the actual operation.
+
+### STEP 8 — Activate Automation
+
+Display a final configuration summary:
+
+Recipient.
+Timezone.
+Delivery time.
+Selected source groups.
+Active sources.
+Enabled categories.
+Article limit.
+Lookback period.
+
+Require the user to click:
+
+ACTIVATE DAILY AUTOMATION.
+
+Only after this explicit action should the application create its scheduled daily trigger.
+
+Display a success screen with:
+
+Automation Active.
+Next Scheduled Run.
+Recipient.
+Configured Timezone.
+
+Provide a link to the dashboard.
+
+---
+
+# 16. TIMEZONE AND SCHEDULING LOGIC
+
+Use native Google Apps Script time-driven triggers.
+
+Default timezone:
+
+Asia/Kolkata.
+
+Default email time:
+
+08:00 AM.
+
+Implement:
+
+- Daily scheduling.
+- Configurable delivery hour.
+- Selected timezone.
+- Safe trigger recreation.
+- Avoid duplicate daily triggers.
+- Manual run.
+- Pause automation.
+- Resume automation.
+- Change schedule.
+- Record next execution estimate.
+- Handle failed executions.
+
+Use the appropriate Apps Script time-based trigger builder and its timezone configuration.
+
+Do not hard-code the timezone in multiple files.
+
+Use one central setting.
+
+Do not promise exact-minute execution.
+
+When changing the schedule, remove only the application's existing scheduled trigger, not unrelated triggers belonging to other scripts.
+
+---
+
+# 17. EMAIL CONFIGURATION AND SECURITY
+
+Use MailApp or GmailApp appropriately, preferring MailApp where only email sending is necessary.
+
+Allow only authorized user configuration of the recipient.
+
+Use:
+
+- Input validation.
+- Authorization checks.
+- Minimal OAuth scopes.
+- Server-side configuration storage.
+- Script Properties for sensitive configuration.
+- No API keys in frontend files.
+- No API keys in HTML.
+- No passwords stored in Sheets.
+- No unnecessary personal data in logs.
+
+The dashboard must not be deployed with public access.
+
+Default deployment access should be restricted to the application owner.
+
+If the user elects to share it with colleagues, explain the security implications and restrict access to an approved Google Workspace audience where possible.
+
+Treat email sending as a privileged action.
+
+Add protection against accidental repeated email sends.
+
+---
+
+# 18. ERROR HANDLING AND RELIABILITY
+
+The automation must continue processing available sources even when individual feeds fail.
+
+Implement:
+
+- Network request error handling.
+- HTTP response validation.
+- Invalid XML handling.
+- Invalid date handling.
+- Empty-feed handling.
+- Missing metadata handling.
+- Spreadsheet failures.
+- Email quota failures.
+- Trigger failures.
+- Duplicate execution prevention.
+- Concurrent execution protection.
+
+Use LockService in critical operations.
+
+Use structured logs containing:
+
+- Timestamp.
+- Module.
+- Operation.
+- Status.
+- Error message.
+- Execution ID.
+
+Never log credentials.
+
+Provide clear frontend error messages.
+
+Store detailed diagnostic information in EXECUTION_LOGS.
+
+---
+
+# 19. PERFORMANCE AND STORAGE MANAGEMENT
+
+The application should operate efficiently within Apps Script quotas.
+
+Requirements:
+
+- Batch-write spreadsheet data.
+- Avoid unnecessary cell-by-cell reads.
+- Reuse cached source information where appropriate.
+- Avoid fetching the same feed repeatedly in one execution.
+- Configure maximum feed counts and article counts.
+- Use reasonable request timeouts.
+- Limit response sizes.
+- Avoid excessive parallel requests.
+- Use a bounded deduplication strategy.
+- Maintain historical records.
+- Provide configurable archival retention.
+- Report quota or execution-limit issues.
+
+Keep the initial target practical for a personal daily digest.
+
+Do not overengineer a system intended to run under personal Google account quotas.
+
+---
+
+# 20. TESTING REQUIREMENTS
+
+Before declaring completion, implement and perform meaningful tests.
+
+Test cases:
+
+1. First-time spreadsheet creation.
+2. Required tabs and headers.
+3. Correct source registry loading.
+4. Valid RSS parsing.
+5. Valid Atom parsing.
+6. arXiv response parsing.
+7. Invalid feed handling.
+8. Duplicate article handling.
+9. Article date filtering.
+10. Category classification.
+11. Media & Entertainment keyword matching.
+12. Source priority scoring.
+13. Relevance scoring.
+14. Email HTML generation.
+15. Test email delivery.
+16. Timezone handling.
+17. Trigger creation.
+18. Trigger modification.
+19. Trigger deletion.
+20. Concurrent execution protection.
+21. Empty-news behavior.
+22. Spreadsheet quota or read/write errors.
+23. Feed failure recovery.
+24. Responsive frontend rendering.
+
+Provide a test function that can be run manually from Apps Script.
+
+Create sample test records only in a dedicated test mode.
+
+Do not contaminate production article history with dummy records.
+
+---
+
+# 21. VISUAL QUALITY ACCEPTANCE CRITERIA
+
+The application must meet the following design criteria.
+
+- Premium enterprise visual identity.
+- Consistent typography.
+- Consistent spacing.
+- Well-structured navigation.
+- Responsive desktop and mobile design.
+- Intuitive setup wizard.
+- Professional editorial email.
+- Clear information hierarchy.
+- Smooth but restrained transitions.
+- Accessible keyboard interactions.
+- No horizontal overflow.
+- No generic AI dashboard template appearance.
+- No fake statistics.
+- No meaningless charts.
+- No decorative controls without functionality.
+- No non-functional buttons.
+- No placeholder pages.
+
+Every major button must perform its intended action.
+
+Show loading indicators during asynchronous operations.
+
+Show clear success, warning and error states.
+
+---
+
+# 22. DOCUMENTATION AND DEPLOYMENT
+
+Create comprehensive documentation.
+
+README.md must explain:
+
+- Product overview.
+- Features.
+- Architecture.
+- Technologies.
+- Prerequisites.
+- Project structure.
+- Setup process.
+- Configuration.
+- Deployment.
+- Scheduling.
+- Troubleshooting.
+- Free quota limitations.
+
+SETUP_GUIDE.md must explain the process for a non-expert user step by step.
+
+DEPLOYMENT_GUIDE.md must explain:
+
+1. How to create a Google Apps Script project.
+2. How to synchronize source files using clasp.
+3. How to configure appsscript.json.
+4. How to authorize required scopes.
+5. How to create the Google Sheet database.
+6. How to deploy as a Google Apps Script web app.
+7. How to restrict application access.
+8. How to activate the daily schedule.
+9. How to verify email delivery.
+10. How to update the application safely.
+
+FREE_TIER_LIMITATIONS.md must document:
+
+- Apps Script execution limitations.
+- URL Fetch quotas.
+- Email sending quotas.
+- Spreadsheet limitations.
+- Trigger scheduling limitations.
+- RSS endpoint availability limitations.
+- External source rate limits.
+- Possible Google service changes.
+
+Never advertise guaranteed lifetime-free availability.
+
+Explain that the design avoids paid services but is subject to third-party free-tier policies and quotas.
+
+---
+
+# 23. DEVELOPMENT EXECUTION PLAN
+
+Do not generate everything randomly.
+
+Build the application in the following phases.
+
+PHASE 1 — Architecture and planning.
+
+- Finalize architecture.
+- Validate the technology choices.
+- Map responsibilities to files.
+- Define data schemas.
+- Define service interfaces.
+- Define source registry structure.
+- Define the application design system.
+
+PHASE 2 — Source research.
+
+- Identify official source websites.
+- Verify public RSS or Atom endpoints.
+- Identify supported public research endpoints.
+- Define regional Google News RSS queries.
+- Create the source catalog.
+- Mark unsupported or unverified sources honestly.
+- Establish fallback discovery strategies.
+
+PHASE 3 — Backend foundation.
+
+- Create setup service.
+- Create configuration service.
+- Create spreadsheet repository.
+- Create settings service.
+- Create logging service.
+
+PHASE 4 — News ingestion.
+
+- Implement feed validation.
+- Implement RSS and Atom parsers.
+- Implement article normalization.
+- Implement deduplication.
+- Implement category classification.
+- Implement relevance scoring.
+- Implement archive storage.
+
+PHASE 5 — Email generation.
+
+- Build HTML digest templates.
+- Build category sections.
+- Build article formatting.
+- Build email preview.
+- Implement test email.
+- Implement daily delivery.
+
+PHASE 6 — Dashboard and setup wizard.
+
+- Build navigation.
+- Build dashboard.
+- Build source library.
+- Build category manager.
+- Build news archive.
+- Build execution logs.
+- Build settings.
+- Build complete setup wizard.
+- Implement frontend/backend communication.
+
+PHASE 7 — Scheduling and integration.
+
+- Implement timezone configuration.
+- Implement daily trigger.
+- Implement activation and pause controls.
+- Implement manual collection.
+- Implement trigger health checks.
+
+PHASE 8 — Testing and deployment.
+
+- Execute test cases.
+- Resolve defects.
+- Verify all buttons and controls.
+- Verify all database operations.
+- Verify email delivery.
+- Verify source collection.
+- Verify scheduling.
+- Deploy the private web app.
+- Provide final setup instructions.
+
+---
+
+# 24. FINAL DELIVERABLES
+
+Produce all of the following:
+
+1. Complete application architecture.
+2. Full project folder structure.
+3. Complete individual source files.
+4. Google Apps Script backend.
+5. Google Apps Script HTML frontend.
+6. Google Sheets database creation logic.
+7. Verified news source catalog.
+8. Feed discovery and validation engine.
+9. RSS and Atom parsing engine.
+10. Article deduplication engine.
+11. Categorization engine.
+12. Relevance scoring engine.
+13. HTML email generation engine.
+14. Daily email scheduling system.
+15. Complete application dashboard.
+16. Multi-step setup wizard.
+17. Timezone configuration.
+18. Email recipient configuration.
+19. Test and health-check system.
+20. Documentation.
+21. Deployment instructions.
+22. Testing report.
+23. Free-tier and quota documentation.
+
+Provide complete contents for every file.
+
+For each file, show:
+
+FILE NAME:
+PURPOSE:
+DEPENDENCIES:
+COMPLETE SOURCE CODE:
+
+Do not combine different modules into one code block or one file.
+
+Do not skip files.
+
+Do not claim that a feature works until the corresponding source code and integration are implemented and tested.
+
+If a real-world integration cannot be verified in your environment, label it clearly and provide the exact manual verification step.
+
+---
+
+# 25. YOUR FIRST RESPONSE AND WORKFLOW
+
+Start by presenting:
+
+1. A concise architecture overview.
+2. The final project structure.
+3. The selected technology stack.
+4. The five category source strategy.
+5. The database design.
+6. The UI design system.
+7. The complete development roadmap.
+
+Then proceed to implement each phase and generate the actual project files.
+
+Do not stop after presenting a theoretical architecture.
+
+Do not replace implementation with a generic explanation.
+
+Work through the complete build in a structured sequence.
+
+If output limits prevent displaying all files in one response, maintain a file completion checklist and continue from the next missing file without repeating or changing already completed modules.
+
+At the end, provide:
+
+- Exact deployment procedure.
+- First-time setup procedure.
+- Email configuration procedure.
+- Timezone configuration procedure.
+- Daily automation activation procedure.
+- Testing procedure.
+- Troubleshooting instructions.
+
+---
+
+# FINAL PRODUCT VISION
+
+Build AI INTELLIGENCE DAILY as a reliable, polished and extensible global AI intelligence platform.
+
+It should automatically discover developments from around the world, identify what is important, organize the information into meaningful categories, highlight Media & Entertainment innovations, retain a historical archive and send a daily briefing directly to the configured email inbox.
+
+The application should feel like a premium professional research and intelligence product, while using a deliberately simple, modular and cost-conscious technical architecture.
+
+Prioritize:
+
+RELIABILITY > COMPLEXITY
+
+ACCURACY > ARTICLE VOLUME
+
+SOURCE CREDIBILITY > CLICKBAIT
+
+MODULARITY > MONOLITHIC CODE
+
+ZERO RECURRING COST > PAID CONVENIENCE
+
+USABILITY > DECORATION
+
+Build this as a real, working, maintainable application—not a visual prototype.

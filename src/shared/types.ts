@@ -1,0 +1,231 @@
+export type SourceGroupCode = 'A' | 'B' | 'C' | 'D' | 'E' | 'F';
+
+export type PrimaryCategory =
+  | 'AI Companies & Labs'
+  | 'AI Research & Academia'
+  | 'Global AI & Technology News'
+  | 'Media & Entertainment AI'
+  | 'Major Studios & Entertainment Giants'
+  | 'AI Products & Developer Tools';
+
+export type PriorityLevel = 'HIGH PRIORITY' | 'MEDIUM PRIORITY' | 'LOW PRIORITY';
+
+export type SourceTier = 1 | 2 | 3;
+
+export type EndpointFormat = 'RSS' | 'Atom' | 'arXiv API' | 'Google News RSS';
+
+export type ValidationStatus = 'Valid' | 'Warning' | 'Failed' | 'Unchecked';
+
+export type RegionCode = 'WORLDWIDE' | 'US' | 'UK' | 'IN' | 'CA' | 'AU';
+
+export type NoNewsBehavior = 'skip' | 'short_notice';
+
+export interface SourceRecord {
+  sourceId: string;
+  sourceName: string;
+  sourceGroup: SourceGroupCode;
+  category: PrimaryCategory;
+  websiteUrl: string;
+  endpointUrl: string;
+  endpointFormat: EndpointFormat;
+  region: RegionCode;
+  language: string;
+  sourceTier: SourceTier;
+  active: boolean;
+  lastChecked: string | null;
+  lastSuccessfulFetch: string | null;
+  lastHttpStatus: number | null;
+  articlesDiscovered: number;
+  validationStatus: ValidationStatus;
+  errorDetails: string;
+  notes?: string;
+}
+
+export interface RelatedCoverage {
+  publisher: string;
+  url: string;
+  sourceTier: SourceTier;
+}
+
+export interface ArticleRecord {
+  articleId: string;
+  dateCollected: string;
+  publicationDate: string;
+  publicationDateEstimated: boolean;
+  primaryCategory: PrimaryCategory;
+  secondaryTags: string[];
+  mediaSubcategories: string[];
+  headline: string;
+  publisher: string;
+  sourceId: string;
+  sourceGroup: SourceGroupCode;
+  sourceTier: SourceTier;
+  region: RegionCode;
+  description: string;
+  articleUrl: string;
+  priority: PriorityLevel;
+  priorityScore: number;
+  scoreReasons: string[];
+  mediaRelevanceScore: number;
+  duplicateGroupId: string;
+  relatedCoverage: RelatedCoverage[];
+  manuallyRecategorized?: boolean;
+}
+
+export interface CategoryRuleConfig {
+  id: string;
+  category: PrimaryCategory;
+  groupCode: SourceGroupCode;
+  enabled: boolean;
+  priorityWeight: number;
+  accentColor: string;
+  description: string;
+  keywords: string[];
+}
+
+export interface MediaSubcategoryRule {
+  code: string;
+  name: string;
+  keywords: string[];
+}
+
+export type WorkspaceRole = 'admin' | 'editor' | 'viewer';
+
+export type EmailDeliveryProvider = 'auto' | 'gmail' | 'sendgrid' | 'postmark' | 'resend';
+
+export interface WorkspaceSummary {
+  workspaceId: string;
+  name: string;
+  role: WorkspaceRole;
+  memberCount: number;
+  createdAt: string;
+}
+
+export interface WorkspaceMemberView {
+  userId: string;
+  name: string;
+  email: string;
+  role: WorkspaceRole;
+  joinedAt: string;
+  hasPassword: boolean;
+}
+
+export interface ServerEmailCapabilities {
+  sendgridConfigured: boolean;
+  postmarkConfigured: boolean;
+  resendConfigured: boolean;
+  anyConfigured: boolean;
+  fromAddress: string;
+}
+
+export interface WorkspaceUser {
+  userId?: string;
+  name: string;
+  email: string;
+  googleConnected?: boolean;
+  hasPassword?: boolean;
+  activeWorkspaceId?: string;
+  activeWorkspaceName?: string;
+  role?: WorkspaceRole;
+  workspaces?: WorkspaceSummary[];
+}
+
+export interface AppSettings {
+  workspaceName?: string;
+  setupCompleted: boolean;
+  walkthroughCompleted: boolean;
+  userName: string;
+  userEmail: string;
+  automationActive: boolean;
+  recipientEmail: string;
+  emailDeliveryProvider?: EmailDeliveryProvider;
+  timezone: string;
+  deliveryHour: number;
+  deliveryMinute: number;
+  lookbackHours: number;
+  maxArticlesInDigest: number;
+  regions: RegionCode[];
+  language: string;
+  enabledCategories: PrimaryCategory[];
+  noNewsBehavior: NoNewsBehavior;
+  archiveRetentionDays: number;
+  spreadsheetId: string;
+  spreadsheetUrl: string;
+  lastDigestSentAt: string | null;
+  lastDigestFingerprint: string | null;
+  nextScheduledRun: string | null;
+}
+
+export interface ExecutionLog {
+  executionId: string;
+  executionStart: string;
+  executionEnd: string;
+  durationMs: number;
+  executionStatus: 'Success' | 'Partial Success' | 'Failed' | 'Skipped';
+  triggerType: 'Manual' | 'Scheduled' | 'Setup Health Check';
+  sourcesAttempted: number;
+  successfulSources: number;
+  failedSources: number;
+  articlesDiscovered: number;
+  articlesAccepted: number;
+  duplicatesRemoved: number;
+  emailStatus: 'Sent' | 'Skipped (No New Articles)' | 'Not Triggered' | 'Failed' | 'Duplicate Guarded';
+  errorDetails: string;
+  feedErrors: Array<{ sourceId: string; sourceName: string; error: string }>;
+}
+
+export interface WeeklyInsightRecord {
+  insightId: string;
+  articleId: string;
+  headline: string;
+  publisher: string;
+  primaryCategory: PrimaryCategory;
+  mediaRelevanceScore: number;
+  articleUrl: string;
+  sessionNote: string;
+  addedAt: string;
+}
+
+export interface DigestSection {
+  title: string;
+  subtitle: string;
+  accentColor: string;
+  isMediaSpotlight?: boolean;
+  articles: ArticleRecord[];
+}
+
+export interface DiscussionTopic {
+  headline: string;
+  publisher: string;
+  articleUrl: string;
+  category: PrimaryCategory;
+  questions: string[];
+}
+
+export interface DigestPayload {
+  generatedAt: string;
+  dateLabel: string;
+  coveragePeriod: string;
+  totalNewArticles: number;
+  sourcesCoveredCount: number;
+  topDevelopments: ArticleRecord[];
+  sections: DigestSection[];
+  discussionTopics: DiscussionTopic[];
+  subject: string;
+  htmlBody: string;
+  textBody: string;
+  fingerprint: string;
+}
+
+export interface HealthCheckItem {
+  id: string;
+  label: string;
+  status: 'passed' | 'warning' | 'failed';
+  detail: string;
+}
+
+export interface HealthCheckReport {
+  checkedAt: string;
+  overallStatus: 'healthy' | 'degraded' | 'failed';
+  checks: HealthCheckItem[];
+}

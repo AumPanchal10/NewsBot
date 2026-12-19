@@ -1,0 +1,6 @@
+{
+  "name": "AI Intelligence Daily",
+  "description": "Global AI Research, News & Media Technology Intelligence Platform with live RSS/arXiv aggregation, Google Sheets archival, Gmail digest delivery, and exportable Google Apps Script project.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
