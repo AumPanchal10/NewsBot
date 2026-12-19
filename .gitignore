@@ -6,3 +6,12 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Runtime database & lock files (never commit live user/archive data)
+data/*.json
+data/*.json.*
+data/*.tmp
+data/*.bak
+data/*.lock
+!data/.gitkeep
+

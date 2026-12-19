@@ -1,7 +1,13 @@
 import { classifyAndScoreArticle, isAiRelevantForBroadFeed } from './classifierAndScorer.ts';
 import { createArticleId, canonicalizeUrl, deduplicateArticles } from './deduplicator.ts';
 import { fetchAndParseSource } from './feedEngine.ts';
-import { loadDatabase, persistDatabase, type WorkspaceRecord } from './storage.ts';
+import {
+  acquireCollectionLease,
+  loadDatabase,
+  mutateDatabase,
+  releaseCollectionLease,
+  type WorkspaceRecord,
+} from './storage.ts';
 import type { ArticleRecord, ExecutionLog, HealthCheckReport } from '../shared/types.ts';
 
 const activeWorkspaceLocks = new Set<string>();
@@ -35,6 +41,11 @@ export async function runCollectionPipeline(
     throw new Error('A collection run is already in progress for this workspace.');
   }
 
+  const leaseAcquired = await acquireCollectionLease(lockKey);
+  if (!leaseAcquired) {
+    throw new Error('A collection run is already in progress for this workspace on another instance.');
+  }
+
   activeWorkspaceLocks.add(lockKey);
   const startMs = Date.now();
   const executionStart = new Date(startMs).toISOString();
@@ -43,9 +54,11 @@ export async function runCollectionPipeline(
   try {
     const db = await loadDatabase();
     const ws = getWorkspaceOrThrow(db.workspaces, lockKey);
-    const activeSources = ws.sources.filter((s) => s.active);
+    const activeSources = ws.sources.filter((s) => s.active).map((s) => ({ ...s }));
     const enabledCategories = new Set(ws.settings.enabledCategories);
     const cutoffMs = startMs - Math.max(24, ws.settings.lookbackHours) * 3600 * 1000;
+    const isInitialArchiveEmpty = ws.archive.length === 0;
+    const categoriesSnapshot = ws.categories;
 
     const feedErrors: Array<{ sourceId: string; sourceName: string; error: string }> = [];
     const candidateArticles: ArticleRecord[] = [];
@@ -87,7 +100,7 @@ export async function runCollectionPipeline(
         for (const rawItem of res.items) {
           const pubMs = Date.parse(rawItem.publicationDate) || startMs;
           // Allow up to 7 days on initial empty archive so first run always populates rich live articles
-          const effectiveCutoff = ws.archive.length === 0 ? startMs - 7 * 24 * 3600 * 1000 : cutoffMs;
+          const effectiveCutoff = isInitialArchiveEmpty ? startMs - 7 * 24 * 3600 * 1000 : cutoffMs;
           if (!rawItem.publicationDateEstimated && pubMs < effectiveCutoff) {
             continue;
           }
@@ -101,7 +114,7 @@ export async function runCollectionPipeline(
           const classified = classifyAndScoreArticle(
             rawItem,
             source,
-            ws.categories,
+            categoriesSnapshot,
             articleId,
             checkedIso
           );
@@ -118,11 +131,7 @@ export async function runCollectionPipeline(
       }
     }
 
-    const dedup = deduplicateArticles(candidateArticles, ws.archive);
-    ws.archive = [...dedup.accepted, ...ws.archive].sort(
-      (a, b) => Date.parse(b.publicationDate) - Date.parse(a.publicationDate)
-    );
-
+    const sourceUpdates = new Map(activeSources.map((s) => [s.sourceId, s]));
     const endMs = Date.now();
     const executionStatus: ExecutionLog['executionStatus'] =
       successfulSources === 0 && activeSources.length > 0
@@ -131,36 +140,57 @@ export async function runCollectionPipeline(
           ? 'Partial Success'
           : 'Success';
 
-    const log: ExecutionLog = {
-      executionId,
-      executionStart,
-      executionEnd: new Date(endMs).toISOString(),
-      durationMs: endMs - startMs,
-      executionStatus,
-      triggerType,
-      sourcesAttempted: activeSources.length,
-      successfulSources,
-      failedSources,
-      articlesDiscovered,
-      articlesAccepted: dedup.accepted.length,
-      duplicatesRemoved: dedup.duplicatesRemoved,
-      emailStatus: 'Not Triggered',
-      errorDetails:
-        feedErrors.length > 0
-          ? `${feedErrors.length} feed(s) encountered errors; remaining ${successfulSources} succeeded.`
-          : '',
-      feedErrors,
-    };
+    const resultPayload = await mutateDatabase((txDb) => {
+      const targetWs = getWorkspaceOrThrow(txDb.workspaces, lockKey);
+      for (const src of targetWs.sources) {
+        const updated = sourceUpdates.get(src.sourceId);
+        if (updated) {
+          src.lastChecked = updated.lastChecked;
+          src.lastHttpStatus = updated.lastHttpStatus;
+          src.lastSuccessfulFetch = updated.lastSuccessfulFetch;
+          src.validationStatus = updated.validationStatus;
+          src.errorDetails = updated.errorDetails;
+          src.articlesDiscovered = updated.articlesDiscovered;
+        }
+      }
 
-    ws.logs.unshift(log);
-    await persistDatabase(db);
+      const dedup = deduplicateArticles(candidateArticles, targetWs.archive);
+      targetWs.archive = [...dedup.accepted, ...targetWs.archive].sort(
+        (a, b) => Date.parse(b.publicationDate) - Date.parse(a.publicationDate)
+      );
 
-    return {
-      log,
-      acceptedArticles: dedup.accepted,
-    };
+      const log: ExecutionLog = {
+        executionId,
+        executionStart,
+        executionEnd: new Date(endMs).toISOString(),
+        durationMs: endMs - startMs,
+        executionStatus,
+        triggerType,
+        sourcesAttempted: activeSources.length,
+        successfulSources,
+        failedSources,
+        articlesDiscovered,
+        articlesAccepted: dedup.accepted.length,
+        duplicatesRemoved: dedup.duplicatesRemoved,
+        emailStatus: 'Not Triggered',
+        errorDetails:
+          feedErrors.length > 0
+            ? `${feedErrors.length} feed(s) encountered errors; remaining ${successfulSources} succeeded.`
+            : '',
+        feedErrors,
+      };
+
+      targetWs.logs.unshift(log);
+      return {
+        log,
+        acceptedArticles: dedup.accepted,
+      };
+    });
+
+    return resultPayload;
   } finally {
     activeWorkspaceLocks.delete(lockKey);
+    await releaseCollectionLease(lockKey).catch(() => undefined);
   }
 }
 

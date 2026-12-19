@@ -1,5 +1,6 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { getDefaultCategoryRules, getDefaultSettings } from './config.ts';
 import { getDefaultSources } from './sourceRegistry.ts';
@@ -15,12 +16,18 @@ import type {
   WorkspaceSummary,
 } from '../shared/types.ts';
 
+export const CURRENT_SCHEMA_VERSION = 2;
+export const INSTANCE_ID =
+  process.env.INSTANCE_ID?.trim() ||
+  `${os.hostname().slice(0, 24)}-${process.pid}-${crypto.randomBytes(3).toString('hex')}`;
+
 export interface AuthAccountRecord {
   userId: string;
   name: string;
   email: string;
   passwordHash?: string;
   googleLinked?: boolean;
+  sessionEpoch?: number;
   createdAt: string;
 }
 
@@ -54,17 +61,80 @@ export interface PasswordResetRecord {
   createdAt: string;
 }
 
+export interface RevokedSessionRecord {
+  jti: string;
+  expiresAt: number;
+  revokedAt: string;
+}
+
+export type ScheduledDeliveryStatus =
+  | 'claimed'
+  | 'collecting'
+  | 'sent'
+  | 'skipped'
+  | 'duplicate_guarded'
+  | 'failed';
+
+export interface ScheduledDeliveryRecord {
+  idempotencyKey: string;
+  workspaceId: string;
+  dateKey: string;
+  status: ScheduledDeliveryStatus;
+  ownerInstanceId: string;
+  leaseExpiresAt: number;
+  attemptCount: number;
+  executionId?: string;
+  digestFingerprint?: string;
+  emailStatus?: ExecutionLog['emailStatus'];
+  lastError?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CollectionLockRecord {
+  workspaceId: string;
+  ownerInstanceId: string;
+  leaseExpiresAt: number;
+  startedAt: string;
+}
+
 export interface PersistentDatabase {
+  schemaVersion: number;
   users: AuthAccountRecord[];
   workspaces: WorkspaceRecord[];
   passwordResets: PasswordResetRecord[];
+  revokedSessions: RevokedSessionRecord[];
+  scheduledDeliveries: ScheduledDeliveryRecord[];
+  collectionLocks: CollectionLockRecord[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.join(DATA_DIR, 'store.json');
+const LOCK_STALE_MS = 30 * 1000;
+const LOCK_RETRY_MS = 25;
+const LOCK_TIMEOUT_MS = 10 * 1000;
+const MAX_REVOKED_RECORDS = 5000;
+const MAX_DELIVERY_RECORDS = 2000;
+
+function getStoragePaths(): { dataDir: string; dbPath: string; lockPath: string } {
+  const dataDir = process.env.DATA_DIR
+    ? path.resolve(process.env.DATA_DIR)
+    : path.resolve(process.cwd(), 'data');
+  return {
+    dataDir,
+    dbPath: path.join(dataDir, 'store.json'),
+    lockPath: path.join(dataDir, 'store.lock'),
+  };
+}
 
 let memoryCache: PersistentDatabase | null = null;
-let writeQueue: Promise<void> = Promise.resolve();
+let cachedMtimeMs = 0;
+let cachedDbPath = '';
+let writeQueue: Promise<unknown> = Promise.resolve();
+
+export function resetStorageCacheForTesting(): void {
+  memoryCache = null;
+  cachedMtimeMs = 0;
+  cachedDbPath = '';
+}
 
 function normalizeSources(rawSources: unknown): SourceRecord[] {
   const defaults = getDefaultSources();
@@ -109,7 +179,12 @@ function normalizeCategoriesAndSettings(
   const mergedSettings: AppSettings = {
     ...defaultSettings,
     ...(rawSettings || {}),
-    workspaceName: (rawSettings?.workspaceName || workspaceName || defaultSettings.workspaceName || 'Primary Intelligence Workspace').trim(),
+    workspaceName: (
+      rawSettings?.workspaceName ||
+      workspaceName ||
+      defaultSettings.workspaceName ||
+      'Primary Intelligence Workspace'
+    ).trim(),
   };
 
   if (newlyAddedCategoryNames.length > 0) {
@@ -157,12 +232,16 @@ export function createWorkspaceRecord(params: {
   };
 }
 
-function createInitialDatabase(): PersistentDatabase {
+export function createInitialDatabase(): PersistentDatabase {
   const now = new Date().toISOString();
   const defaultSettings = getDefaultSettings();
   return {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
     users: [],
     passwordResets: [],
+    revokedSessions: [],
+    scheduledDeliveries: [],
+    collectionLocks: [],
     workspaces: [
       {
         workspaceId: 'ws-default',
@@ -181,146 +260,310 @@ function createInitialDatabase(): PersistentDatabase {
   };
 }
 
-export async function loadDatabase(): Promise<PersistentDatabase> {
-  if (memoryCache) return memoryCache;
+function pruneEphemeralRecords(db: PersistentDatabase, nowMs = Date.now()): void {
+  db.passwordResets = (db.passwordResets || []).filter((r) => r.expiresAt > nowMs);
+  db.revokedSessions = (db.revokedSessions || [])
+    .filter((r) => r.expiresAt > nowMs)
+    .slice(-MAX_REVOKED_RECORDS);
+  db.collectionLocks = (db.collectionLocks || []).filter((l) => l.leaseExpiresAt > nowMs);
+  const cutoffMs = nowMs - 90 * 24 * 3600 * 1000;
+  db.scheduledDeliveries = (db.scheduledDeliveries || [])
+    .filter((d) => Date.parse(d.updatedAt) >= cutoffMs || d.leaseExpiresAt > nowMs)
+    .slice(-MAX_DELIVERY_RECORDS);
+}
 
-  await fs.mkdir(DATA_DIR, { recursive: true });
-  try {
-    const raw = await fs.readFile(DB_PATH, 'utf-8');
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+/**
+ * Pure migration/normalization helper that converts either a legacy single-tenant
+ * store object or an older v1 multi-workspace object into schemaVersion 2 without
+ * losing archived articles, sources, settings, logs, or weekly insights.
+ */
+export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
+  db: PersistentDatabase;
+  migrated: boolean;
+} {
+  const nowMs = Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
-    // Case 1: Already migrated multi-workspace schema
-    if (Array.isArray(parsed.workspaces)) {
-      const users: AuthAccountRecord[] = Array.isArray(parsed.users)
-        ? (parsed.users as AuthAccountRecord[]).map((u) => ({
-            userId: String(u.userId || `usr-${crypto.randomBytes(5).toString('hex')}`),
-            name: String(u.name || ''),
-            email: String(u.email || '').toLowerCase(),
-            passwordHash: typeof u.passwordHash === 'string' ? u.passwordHash : undefined,
-            googleLinked: Boolean(u.googleLinked),
-            createdAt: String(u.createdAt || new Date().toISOString()),
-          }))
-        : [];
+  // Case 1: Multi-workspace schema (v1 or v2)
+  if (Array.isArray(parsed.workspaces)) {
+    const priorVersion = Number(parsed.schemaVersion || 1);
+    const users: AuthAccountRecord[] = Array.isArray(parsed.users)
+      ? (parsed.users as AuthAccountRecord[]).map((u) => ({
+          userId: String(u.userId || `usr-${crypto.randomBytes(5).toString('hex')}`),
+          name: String(u.name || ''),
+          email: String(u.email || '').toLowerCase(),
+          passwordHash: typeof u.passwordHash === 'string' ? u.passwordHash : undefined,
+          googleLinked: Boolean(u.googleLinked),
+          sessionEpoch: Number.isInteger(u.sessionEpoch) && (u.sessionEpoch as number) >= 0 ? u.sessionEpoch : 0,
+          createdAt: String(u.createdAt || nowIso),
+        }))
+      : [];
 
-      const workspaces: WorkspaceRecord[] = (parsed.workspaces as WorkspaceRecord[]).map((ws) => {
-        const wsName = String(ws.name || ws.settings?.workspaceName || 'Primary Intelligence Workspace');
-        const { categories, settings } = normalizeCategoriesAndSettings(
-          ws.categories,
-          ws.settings,
-          wsName
-        );
-        return {
-          workspaceId: String(ws.workspaceId || `ws-${crypto.randomBytes(5).toString('hex')}`),
-          name: wsName,
-          createdBy: String(ws.createdBy || ''),
-          createdAt: String(ws.createdAt || new Date().toISOString()),
-          members: Array.isArray(ws.members)
-            ? ws.members.map((m) => ({
-                userId: String(m.userId || ''),
-                email: String(m.email || '').toLowerCase(),
-                name: String(m.name || ''),
-                role: (['admin', 'editor', 'viewer'].includes(m.role) ? m.role : 'viewer') as WorkspaceRole,
-                joinedAt: String(m.joinedAt || new Date().toISOString()),
-              }))
-            : [],
-          settings,
-          sources: normalizeSources(ws.sources),
-          categories,
-          archive: Array.isArray(ws.archive) ? ws.archive : [],
-          logs: Array.isArray(ws.logs) ? ws.logs : [],
-          weeklyInsights: Array.isArray(ws.weeklyInsights) ? ws.weeklyInsights : [],
-        };
-      });
-
-      const nowMs = Date.now();
-      const passwordResets: PasswordResetRecord[] = Array.isArray(parsed.passwordResets)
-        ? (parsed.passwordResets as PasswordResetRecord[]).filter((r) => r.expiresAt > nowMs)
-        : [];
-
-      memoryCache = {
-        users,
-        workspaces: workspaces.length > 0 ? workspaces : createInitialDatabase().workspaces,
-        passwordResets,
+    const workspaces: WorkspaceRecord[] = (parsed.workspaces as WorkspaceRecord[]).map((ws) => {
+      const wsName = String(ws.name || ws.settings?.workspaceName || 'Primary Intelligence Workspace');
+      const { categories, settings } = normalizeCategoriesAndSettings(
+        ws.categories,
+        ws.settings,
+        wsName
+      );
+      return {
+        workspaceId: String(ws.workspaceId || `ws-${crypto.randomBytes(5).toString('hex')}`),
+        name: wsName,
+        createdBy: String(ws.createdBy || ''),
+        createdAt: String(ws.createdAt || nowIso),
+        members: Array.isArray(ws.members)
+          ? ws.members.map((m) => ({
+              userId: String(m.userId || ''),
+              email: String(m.email || '').toLowerCase(),
+              name: String(m.name || ''),
+              role: (['admin', 'editor', 'viewer'].includes(m.role) ? m.role : 'viewer') as WorkspaceRole,
+              joinedAt: String(m.joinedAt || nowIso),
+            }))
+          : [],
+        settings,
+        sources: normalizeSources(ws.sources),
+        categories,
+        archive: Array.isArray(ws.archive) ? ws.archive : [],
+        logs: Array.isArray(ws.logs) ? ws.logs : [],
+        weeklyInsights: Array.isArray(ws.weeklyInsights) ? ws.weeklyInsights : [],
       };
+    });
+
+    const db: PersistentDatabase = {
+      schemaVersion: CURRENT_SCHEMA_VERSION,
+      users,
+      workspaces: workspaces.length > 0 ? workspaces : createInitialDatabase().workspaces,
+      passwordResets: Array.isArray(parsed.passwordResets)
+        ? (parsed.passwordResets as PasswordResetRecord[])
+        : [],
+      revokedSessions: Array.isArray(parsed.revokedSessions)
+        ? (parsed.revokedSessions as RevokedSessionRecord[])
+        : [],
+      scheduledDeliveries: Array.isArray(parsed.scheduledDeliveries)
+        ? (parsed.scheduledDeliveries as ScheduledDeliveryRecord[])
+        : [],
+      collectionLocks: Array.isArray(parsed.collectionLocks)
+        ? (parsed.collectionLocks as CollectionLockRecord[])
+        : [],
+    };
+    pruneEphemeralRecords(db, nowMs);
+    return { db, migrated: priorVersion < CURRENT_SCHEMA_VERSION };
+  }
+
+  // Case 2: Legacy single-tenant store.json -> migrate cleanly into ws-default
+  const legacyAuth = parsed.authAccount as
+    | { name?: string; email?: string; passwordHash?: string; googleLinked?: boolean }
+    | undefined;
+  const legacySettings = parsed.settings as Partial<AppSettings> | undefined;
+  const wsName = legacySettings?.workspaceName || 'Primary Intelligence Workspace';
+  const { categories, settings } = normalizeCategoriesAndSettings(
+    parsed.categories,
+    legacySettings,
+    wsName
+  );
+
+  const users: AuthAccountRecord[] = [];
+  const members: WorkspaceMemberRecord[] = [];
+  let createdBy = '';
+
+  if (legacyAuth?.email) {
+    const uid = `usr-${crypto.randomBytes(5).toString('hex')}`;
+    const cleanEmail = String(legacyAuth.email).trim().toLowerCase();
+    const cleanName = String(legacyAuth.name || cleanEmail.split('@')[0]);
+    createdBy = uid;
+    users.push({
+      userId: uid,
+      name: cleanName,
+      email: cleanEmail,
+      passwordHash: typeof legacyAuth.passwordHash === 'string' ? legacyAuth.passwordHash : undefined,
+      googleLinked: Boolean(legacyAuth.googleLinked),
+      sessionEpoch: 0,
+      createdAt: nowIso,
+    });
+    members.push({
+      userId: uid,
+      email: cleanEmail,
+      name: cleanName,
+      role: 'admin',
+      joinedAt: nowIso,
+    });
+  }
+
+  const db: PersistentDatabase = {
+    schemaVersion: CURRENT_SCHEMA_VERSION,
+    users,
+    passwordResets: [],
+    revokedSessions: [],
+    scheduledDeliveries: [],
+    collectionLocks: [],
+    workspaces: [
+      {
+        workspaceId: 'ws-default',
+        name: wsName,
+        createdBy,
+        createdAt: nowIso,
+        members,
+        settings,
+        sources: normalizeSources(parsed.sources),
+        categories,
+        archive: Array.isArray(parsed.archive) ? (parsed.archive as ArticleRecord[]) : [],
+        logs: Array.isArray(parsed.logs) ? (parsed.logs as ExecutionLog[]) : [],
+        weeklyInsights: Array.isArray(parsed.weeklyInsights)
+          ? (parsed.weeklyInsights as WeeklyInsightRecord[])
+          : [],
+      },
+    ],
+  };
+
+  return { db, migrated: true };
+}
+
+async function acquireFileLock(lockPath: string): Promise<() => Promise<void>> {
+  const start = Date.now();
+  while (true) {
+    try {
+      const handle = await fs.open(lockPath, 'wx');
+      await handle.writeFile(JSON.stringify({ pid: process.pid, instanceId: INSTANCE_ID, ts: Date.now() }));
+      await handle.close();
+      return async () => {
+        await fs.unlink(lockPath).catch(() => undefined);
+      };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code !== 'EEXIST') {
+        throw err;
+      }
+      // Recover stale lock left behind by a crashed process
+      try {
+        const stat = await fs.stat(lockPath);
+        if (Date.now() - stat.mtimeMs > LOCK_STALE_MS) {
+          await fs.unlink(lockPath).catch(() => undefined);
+          continue;
+        }
+      } catch {
+        continue;
+      }
+      if (Date.now() - start > LOCK_TIMEOUT_MS) {
+        throw new Error('Timed out waiting for database lock.');
+      }
+      await new Promise((r) => setTimeout(r, LOCK_RETRY_MS));
+    }
+  }
+}
+
+async function writeFileAtomically(filePath: string, content: string): Promise<number> {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmpPath = `${filePath}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+  const handle = await fs.open(tmpPath, 'w', 0o600);
+  try {
+    await handle.writeFile(content, 'utf-8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await fs.rename(tmpPath, filePath);
+  const stat = await fs.stat(filePath);
+  return stat.mtimeMs;
+}
+
+async function readDatabaseFromDisk(): Promise<PersistentDatabase> {
+  const { dataDir, dbPath } = getStoragePaths();
+  await fs.mkdir(dataDir, { recursive: true });
+  try {
+    const stat = await fs.stat(dbPath);
+    if (memoryCache && cachedDbPath === dbPath && stat.mtimeMs === cachedMtimeMs) {
       return memoryCache;
     }
-
-    // Case 2: Migrate legacy single-tenant store.json cleanly into ws-default
-    const legacyAuth = parsed.authAccount as
-      | { name?: string; email?: string; passwordHash?: string; googleLinked?: boolean }
-      | undefined;
-    const legacySettings = parsed.settings as Partial<AppSettings> | undefined;
-    const wsName = legacySettings?.workspaceName || 'Primary Intelligence Workspace';
-    const { categories, settings } = normalizeCategoriesAndSettings(
-      parsed.categories,
-      legacySettings,
-      wsName
-    );
-
-    const users: AuthAccountRecord[] = [];
-    const members: WorkspaceMemberRecord[] = [];
-    let createdBy = '';
-
-    if (legacyAuth?.email) {
-      const uid = `usr-${crypto.randomBytes(5).toString('hex')}`;
-      const cleanEmail = String(legacyAuth.email).trim().toLowerCase();
-      const cleanName = String(legacyAuth.name || cleanEmail.split('@')[0]);
-      const now = new Date().toISOString();
-      createdBy = uid;
-      users.push({
-        userId: uid,
-        name: cleanName,
-        email: cleanEmail,
-        passwordHash: typeof legacyAuth.passwordHash === 'string' ? legacyAuth.passwordHash : undefined,
-        googleLinked: Boolean(legacyAuth.googleLinked),
-        createdAt: now,
-      });
-      members.push({
-        userId: uid,
-        email: cleanEmail,
-        name: cleanName,
-        role: 'admin',
-        joinedAt: now,
-      });
+    const raw = await fs.readFile(dbPath, 'utf-8');
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const { db, migrated } = normalizeOrMigrateDatabase(parsed);
+    memoryCache = db;
+    cachedDbPath = dbPath;
+    cachedMtimeMs = stat.mtimeMs;
+    if (migrated) {
+      const mtime = await writeFileAtomically(dbPath, JSON.stringify(db, null, 2));
+      cachedMtimeMs = mtime;
     }
-
-    memoryCache = {
-      users,
-      passwordResets: [],
-      workspaces: [
-        {
-          workspaceId: 'ws-default',
-          name: wsName,
-          createdBy,
-          createdAt: new Date().toISOString(),
-          members,
-          settings,
-          sources: normalizeSources(parsed.sources),
-          categories,
-          archive: Array.isArray(parsed.archive) ? (parsed.archive as ArticleRecord[]) : [],
-          logs: Array.isArray(parsed.logs) ? (parsed.logs as ExecutionLog[]) : [],
-          weeklyInsights: Array.isArray(parsed.weeklyInsights)
-            ? (parsed.weeklyInsights as WeeklyInsightRecord[])
-            : [],
-        },
-      ],
-    };
-    await persistDatabase(memoryCache);
-  } catch {
-    memoryCache = createInitialDatabase();
-    await persistDatabase(memoryCache);
+    return db;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      const initial = createInitialDatabase();
+      const mtime = await writeFileAtomically(dbPath, JSON.stringify(initial, null, 2));
+      memoryCache = initial;
+      cachedDbPath = dbPath;
+      cachedMtimeMs = mtime;
+      return initial;
+    }
+    throw err;
   }
-  return memoryCache;
+}
+
+export async function loadDatabase(): Promise<PersistentDatabase> {
+  const { dbPath } = getStoragePaths();
+  if (memoryCache && cachedDbPath === dbPath) {
+    try {
+      const stat = await fs.stat(dbPath);
+      if (stat.mtimeMs === cachedMtimeMs) {
+        return memoryCache;
+      }
+    } catch {
+      return memoryCache;
+    }
+  }
+  return readDatabaseFromDisk();
 }
 
 export async function persistDatabase(db: PersistentDatabase): Promise<void> {
-  memoryCache = db;
+  const { dataDir, dbPath, lockPath } = getStoragePaths();
+  pruneEphemeralRecords(db);
   const payload = JSON.stringify(db, null, 2);
-  writeQueue = writeQueue.then(async () => {
-    await fs.mkdir(DATA_DIR, { recursive: true });
-    await fs.writeFile(DB_PATH, payload, 'utf-8');
+
+  const task = writeQueue.then(async () => {
+    await fs.mkdir(dataDir, { recursive: true });
+    const release = await acquireFileLock(lockPath);
+    try {
+      const mtime = await writeFileAtomically(dbPath, payload);
+      memoryCache = db;
+      cachedDbPath = dbPath;
+      cachedMtimeMs = mtime;
+    } finally {
+      await release();
+    }
   });
-  await writeQueue;
+  writeQueue = task.catch(() => undefined);
+  await task;
+}
+
+/**
+ * Transactional read-modify-write under an in-process queue and cross-process
+ * advisory file lock. Prevents concurrent updates from clobbering each other.
+ */
+export async function mutateDatabase<T>(
+  mutator: (db: PersistentDatabase) => Promise<T> | T
+): Promise<T> {
+  const { dataDir, dbPath, lockPath } = getStoragePaths();
+  let result!: T;
+
+  const task = writeQueue.then(async () => {
+    await fs.mkdir(dataDir, { recursive: true });
+    const release = await acquireFileLock(lockPath);
+    try {
+      const db = await readDatabaseFromDisk();
+      result = await mutator(db);
+      pruneEphemeralRecords(db);
+      const mtime = await writeFileAtomically(dbPath, JSON.stringify(db, null, 2));
+      memoryCache = db;
+      cachedDbPath = dbPath;
+      cachedMtimeMs = mtime;
+    } finally {
+      await release();
+    }
+  });
+  writeQueue = task.catch(() => undefined);
+  await task;
+  return result;
 }
 
 export function findUserByEmail(db: PersistentDatabase, email: string): AuthAccountRecord | undefined {
@@ -338,8 +581,7 @@ export function linkUserMembershipAndEnsureWorkspace(
   user: AuthAccountRecord
 ): WorkspaceRecord {
   const cleanEmail = user.email.toLowerCase();
-  // 1. Bind any pre-invited pending member records matching this user's email
-  let joinedWorkspaces: WorkspaceRecord[] = [];
+  const joinedWorkspaces: WorkspaceRecord[] = [];
   for (const ws of db.workspaces) {
     for (const member of ws.members) {
       if (member.userId === user.userId || member.email.toLowerCase() === cleanEmail) {
@@ -354,7 +596,6 @@ export function linkUserMembershipAndEnsureWorkspace(
     return joinedWorkspaces[0];
   }
 
-  // 2. If initial ws-default exists with 0 members (fresh install), claim it
   const unclaimedDefault = db.workspaces.find(
     (ws) => ws.workspaceId === 'ws-default' && ws.members.length === 0
   );
@@ -375,7 +616,6 @@ export function linkUserMembershipAndEnsureWorkspace(
     return unclaimedDefault;
   }
 
-  // 3. Otherwise create a fresh personal/team workspace for this new user
   const fresh = createWorkspaceRecord({
     name: `${user.name.split(' ')[0] || 'My'}'s Workspace`,
     owner: { userId: user.userId, name: user.name, email: cleanEmail },
@@ -447,5 +687,35 @@ export function buildWorkspaceMemberViews(
       joinedAt: m.joinedAt,
       hasPassword: Boolean(matched?.passwordHash),
     };
+  });
+}
+
+// Durable collection lease helpers
+export async function acquireCollectionLease(
+  workspaceId: string,
+  leaseDurationMs = 5 * 60 * 1000
+): Promise<boolean> {
+  return mutateDatabase((db) => {
+    const now = Date.now();
+    const existing = db.collectionLocks.find((l) => l.workspaceId === workspaceId);
+    if (existing && existing.leaseExpiresAt > now) {
+      return false;
+    }
+    db.collectionLocks = db.collectionLocks.filter((l) => l.workspaceId !== workspaceId);
+    db.collectionLocks.push({
+      workspaceId,
+      ownerInstanceId: INSTANCE_ID,
+      leaseExpiresAt: now + leaseDurationMs,
+      startedAt: new Date(now).toISOString(),
+    });
+    return true;
+  });
+}
+
+export async function releaseCollectionLease(workspaceId: string): Promise<void> {
+  await mutateDatabase((db) => {
+    db.collectionLocks = db.collectionLocks.filter(
+      (l) => !(l.workspaceId === workspaceId && l.ownerInstanceId === INSTANCE_ID)
+    );
   });
 }

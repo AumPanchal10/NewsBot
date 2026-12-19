@@ -1,0 +1,55 @@
+name: CI Security & Quality Checks
+
+on:
+  push:
+    branches:
+      - main
+      - 'feature/**'
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Ensure runtime data files are not committed
+        run: |
+          if git ls-files --error-unmatch data/store.json >/dev/null 2>&1; then
+            echo "ERROR: data/store.json is tracked in Git. Remove it with: git rm --cached data/store.json"
+            exit 1
+          fi
+          echo "OK: Runtime data/store.json is not tracked in Git."
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: TypeScript check
+        run: bun run lint
+
+      - name: Unit & security tests
+        run: bun run test
+
+      - name: Firestore security rules lint
+        run: bun run lint:rules
+
+      - name: Production frontend build
+        run: bun run build

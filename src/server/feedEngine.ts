@@ -1,5 +1,5 @@
 import { XMLParser } from 'fast-xml-parser';
-import { assertSafeOutboundHost, sanitizeArticleLink, sanitizePlainText } from './security.ts';
+import { safeFetchWithPinnedDns, sanitizeArticleLink, sanitizePlainText } from './security.ts';
 import type { EndpointFormat, SourceRecord } from '../shared/types.ts';
 
 const MAX_RESPONSE_BYTES = 2.5 * 1024 * 1024; // 2.5 MB cap per feed
@@ -114,33 +114,23 @@ function extractGoogleNewsPublisher(title: string, fallbackSource: string, sourc
 }
 
 async function fetchTextWithTimeoutAndLimit(url: string): Promise<{ status: number; body: string }> {
-  const safeUrl = await assertSafeOutboundHost(url);
-
   let attempt = 0;
   let lastError: unknown;
 
   while (attempt < 2) {
     attempt += 1;
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
-
     try {
-      const res = await fetch(safeUrl.toString(), {
-        method: 'GET',
-        redirect: 'follow',
-        signal: controller.signal,
+      const res = await safeFetchWithPinnedDns(url, {
+        timeoutMs: REQUEST_TIMEOUT_MS,
+        maxBytes: MAX_RESPONSE_BYTES,
+        maxRedirects: 5,
         headers: {
           'User-Agent': 'AI-Intelligence-Daily/1.0 (+RSS-Reader)',
           Accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.5',
         },
       });
 
-      // Verify final redirected URL is also safe
-      if (res.url) {
-        await assertSafeOutboundHost(res.url);
-      }
-
-      if (!res.ok) {
+      if (res.status < 200 || res.status >= 300) {
         if (res.status >= 500 && attempt < 2) {
           await new Promise((r) => setTimeout(r, 400 * attempt));
           continue;
@@ -148,36 +138,23 @@ async function fetchTextWithTimeoutAndLimit(url: string): Promise<{ status: numb
         return { status: res.status, body: '' };
       }
 
-      const reader = res.body?.getReader();
-      if (!reader) {
-        const text = await res.text();
-        return { status: res.status, body: text.slice(0, MAX_RESPONSE_BYTES) };
-      }
-
-      const chunks: Uint8Array[] = [];
-      let total = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          total += value.byteLength;
-          if (total > MAX_RESPONSE_BYTES) {
-            reader.cancel().catch(() => undefined);
-            throw new Error('Feed response exceeded 2.5 MB limit.');
-          }
-          chunks.push(value);
-        }
-      }
-      const decoder = new TextDecoder('utf-8');
-      const body = decoder.decode(Buffer.concat(chunks));
-      return { status: res.status, body };
+      return { status: res.status, body: res.body };
     } catch (err) {
       lastError = err;
+      // Do not retry blocked/SSRF errors or size-limit errors
+      const msg = err instanceof Error ? err.message.toLowerCase() : '';
+      if (
+        msg.includes('not permitted') ||
+        msg.includes('restricted range') ||
+        msg.includes('blocked') ||
+        msg.includes('redirect') ||
+        msg.includes('exceeded')
+      ) {
+        throw err;
+      }
       if (attempt < 2) {
         await new Promise((r) => setTimeout(r, 400 * attempt));
       }
-    } finally {
-      clearTimeout(timer);
     }
   }
 

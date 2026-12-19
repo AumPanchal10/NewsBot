@@ -9,7 +9,11 @@
     "build": "vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
-    "lint": "tsc --noEmit"
+    "lint": "tsc --noEmit",
+    "lint:rules": "eslint firestore.rules",
+    "test": "tsx --test tests/*.test.ts",
+    "migrate:store": "tsx scripts/migrate-store.ts",
+    "check": "npm run lint && npm run test && npm run lint:rules && npm run build"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

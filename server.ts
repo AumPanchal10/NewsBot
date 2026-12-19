@@ -9,15 +9,23 @@ import { getServerEmailCapabilities, sendEmailViaServerProvider } from './src/se
 import { validateFeedEndpoint } from './src/server/feedEngine.ts';
 import { isCollectionLocked, runCollectionPipeline, runSystemHealthCheck } from './src/server/pipeline.ts';
 import { computeNextScheduledRunDisplay, startDailyScheduler } from './src/server/scheduler.ts';
-import { isValidEmail, isValidTimezone, sanitizePlainText, validateExternalFeedUrl } from './src/server/security.ts';
 import {
+  escapeHtml,
+  isValidEmail,
+  isValidTimezone,
+  sanitizeHeaderValue,
+  sanitizePlainText,
+  validateExternalFeedUrl,
+} from './src/server/security.ts';
+import {
+  assertSessionSecurityConfig,
   createSessionToken,
   generateResetToken,
   hashPassword,
   hashResetToken,
-  revokeSessionToken,
+  revokeSessionTokenDurable,
   verifyPassword,
-  verifySessionToken,
+  verifySessionTokenDurable,
 } from './src/server/sessionAuth.ts';
 import {
   buildWorkspaceMemberViews,
@@ -47,18 +55,45 @@ interface AuthedRequest extends express.Request {
   workspaceUser?: WorkspaceUser;
 }
 
-const forgotRateBuckets = new Map<string, { count: number; resetAt: number }>();
+const rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
-function checkForgotRateLimit(key: string): boolean {
+function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
   const now = Date.now();
-  const bucket = forgotRateBuckets.get(key);
+  if (rateBuckets.size > 5000) {
+    for (const [k, v] of rateBuckets) {
+      if (v.resetAt < now) rateBuckets.delete(k);
+    }
+  }
+  const bucket = rateBuckets.get(key);
   if (!bucket || bucket.resetAt < now) {
-    forgotRateBuckets.set(key, { count: 1, resetAt: now + 15 * 60 * 1000 });
+    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
-  if (bucket.count >= 5) return false;
+  if (bucket.count >= maxRequests) return false;
   bucket.count += 1;
   return true;
+}
+
+function checkForgotRateLimit(key: string): boolean {
+  return checkRateLimit(`forgot:${key}`, 5, 15 * 60 * 1000);
+}
+
+function getSafeBaseUrl(req: express.Request): string {
+  const configured = process.env.APP_URL?.trim();
+  if (configured) {
+    try {
+      const parsed = new URL(configured);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        return parsed.origin;
+      }
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  const rawHost = String(req.get('host') || 'localhost:3000').trim();
+  const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost:3000';
+  const proto = req.protocol === 'https' ? 'https' : 'http';
+  return `${proto}://${safeHost}`;
 }
 
 function extractBearerToken(req: express.Request): string | undefined {
@@ -87,18 +122,22 @@ function buildWorkspaceUserPayload(
   };
 }
 
-function requireWorkspaceSession(
+async function requireWorkspaceSession(
   req: AuthedRequest,
   res: express.Response,
   next: express.NextFunction
-): void {
-  const user = verifySessionToken(extractBearerToken(req));
-  if (!user) {
-    res.status(401).json({ error: 'Session expired or signed out. Please sign in.' });
-    return;
+): Promise<void> {
+  try {
+    const user = await verifySessionTokenDurable(extractBearerToken(req));
+    if (!user) {
+      res.status(401).json({ error: 'Session expired or signed out. Please sign in.' });
+      return;
+    }
+    req.workspaceUser = user;
+    next();
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Session verification error.' });
   }
-  req.workspaceUser = user;
-  next();
 }
 
 async function resolveContext(
@@ -143,14 +182,22 @@ async function resolveContext(
 const PORT = Number(process.env.PORT) || 3000;
 
 async function startServer() {
+  assertSessionSecurityConfig();
   const app = express();
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
   app.use(express.json({ limit: '1mb' }));
 
   // Public auth status check (never leaks private articles, secrets, or hashes)
   app.get('/api/auth/status', async (req, res) => {
     try {
       const token = extractBearerToken(req);
-      const sessionUser = verifySessionToken(token);
+      const sessionUser = await verifySessionTokenDurable(token);
       const db = await loadDatabase();
       const firstUser = db.users[0];
       const defaultWs = db.workspaces[0];
@@ -197,6 +244,9 @@ async function startServer() {
   // Email ID + Password account registration (multi-user enabled)
   app.post('/api/auth/register', async (req, res) => {
     try {
+      if (!checkRateLimit(`register:${req.ip || 'local'}`, 10, 15 * 60 * 1000)) {
+        return res.status(429).json({ error: 'Too many registration attempts. Please try again shortly.' });
+      }
       const rawName = sanitizePlainText(String(req.body?.name || ''), 80);
       const rawEmail = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
@@ -230,6 +280,7 @@ async function startServer() {
           email: rawEmail,
           passwordHash: hashPassword(password),
           googleLinked: false,
+          sessionEpoch: 0,
           createdAt: new Date().toISOString(),
         };
         db.users.push(account);
@@ -243,7 +294,7 @@ async function startServer() {
       await persistDatabase(db);
 
       const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role);
-      const sessionToken = createSessionToken(userPayload);
+      const sessionToken = createSessionToken(userPayload, account.sessionEpoch || 0);
 
       return res.status(201).json({
         sessionToken,
@@ -261,6 +312,9 @@ async function startServer() {
       const rawEmail = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
 
+      if (!checkRateLimit(`login:${req.ip || 'local'}:${rawEmail}`, 15, 15 * 60 * 1000)) {
+        return res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes.' });
+      }
       if (!rawEmail || !isValidEmail(rawEmail)) {
         return res.status(400).json({ error: 'Please enter a valid email ID.' });
       }
@@ -286,7 +340,7 @@ async function startServer() {
       await persistDatabase(db);
 
       const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role);
-      const sessionToken = createSessionToken(userPayload);
+      const sessionToken = createSessionToken(userPayload, account.sessionEpoch || 0);
 
       return res.json({
         sessionToken,
@@ -332,8 +386,7 @@ async function startServer() {
         });
         await persistDatabase(db);
 
-        const appUrl =
-          process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+        const appUrl = getSafeBaseUrl(req);
         const resetLink = `${appUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
 
         if (emailCaps.anyConfigured) {
@@ -341,9 +394,9 @@ async function startServer() {
             toEmail: rawEmail,
             subject: 'AI Intelligence Daily — Password Reset Request',
             textBody: `Use this link within 15 minutes to reset your password: ${resetLink}\n\nReset Code: ${rawToken}`,
-            htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:520px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">Reset your password</h2><p style="color:#334155;font-size:14px;">Click below or paste the reset code in the sign-in screen within 15 minutes.</p><p style="margin:18px 0;"><a href="${resetLink}" style="background:#6558F5;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600;">Reset Password</a></p><p style="font-size:12px;color:#64748B;">Reset code: <code>${rawToken}</code></p></div></div>`,
+            htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:520px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">Reset your password</h2><p style="color:#334155;font-size:14px;">Click below or paste the reset code in the sign-in screen within 15 minutes.</p><p style="margin:18px 0;"><a href="${escapeHtml(resetLink)}" style="background:#6558F5;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600;">Reset Password</a></p><p style="font-size:12px;color:#64748B;">Reset code: <code>${escapeHtml(rawToken)}</code></p></div></div>`,
           });
-        } else {
+        } else if (process.env.NODE_ENV !== 'production') {
           console.info(`[Password Reset Preview] ${rawEmail} -> ${resetLink}`);
         }
       }
@@ -389,6 +442,7 @@ async function startServer() {
       }
 
       account.passwordHash = hashPassword(newPassword);
+      account.sessionEpoch = (account.sessionEpoch || 0) + 1;
       db.passwordResets.splice(idx, 1);
       await persistDatabase(db);
 
@@ -455,7 +509,7 @@ async function startServer() {
       await persistDatabase(db);
 
       const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role, true);
-      const sessionToken = createSessionToken(userPayload);
+      const sessionToken = createSessionToken(userPayload, account.sessionEpoch || 0);
 
       return res.json({
         sessionToken,
@@ -467,10 +521,14 @@ async function startServer() {
     }
   });
 
-  // Revoke active workspace session on logout
-  app.post('/api/auth/logout', (req, res) => {
-    revokeSessionToken(extractBearerToken(req));
-    res.json({ ok: true });
+  // Revoke active workspace session durably on logout
+  app.post('/api/auth/logout', async (req, res) => {
+    try {
+      await revokeSessionTokenDurable(extractBearerToken(req));
+      res.json({ ok: true });
+    } catch {
+      res.json({ ok: true });
+    }
   });
 
   // Require valid workspace session token for all workspace API routes below
@@ -495,6 +553,7 @@ async function startServer() {
       }
 
       ctx.account.passwordHash = hashPassword(newPassword);
+      ctx.account.sessionEpoch = (ctx.account.sessionEpoch || 0) + 1;
       await persistDatabase(ctx.db);
 
       const updatedUser = buildWorkspaceUserPayload(
@@ -504,7 +563,7 @@ async function startServer() {
         ctx.role,
         req.workspaceUser?.googleConnected
       );
-      const sessionToken = createSessionToken(updatedUser);
+      const sessionToken = createSessionToken(updatedUser, ctx.account.sessionEpoch);
 
       return res.json({ ok: true, sessionToken, user: updatedUser });
     } catch (err) {
@@ -556,7 +615,7 @@ async function startServer() {
         'admin',
         req.workspaceUser?.googleConnected
       );
-      const sessionToken = createSessionToken(userPayload);
+      const sessionToken = createSessionToken(userPayload, ctx.account.sessionEpoch || 0);
 
       return res.status(201).json({
         sessionToken,
@@ -595,7 +654,7 @@ async function startServer() {
         member.role,
         req.workspaceUser?.googleConnected
       );
-      const sessionToken = createSessionToken(userPayload);
+      const sessionToken = createSessionToken(userPayload, ctx.account.sessionEpoch || 0);
       return res.json({ sessionToken, user: userPayload });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to switch workspace.' });
@@ -1218,17 +1277,16 @@ async function startServer() {
         return res.status(400).json({ error: 'Configure a valid recipient email first.' });
       }
 
-      const dashboardUrl =
-        process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      const dashboardUrl = getSafeBaseUrl(req);
 
       if (isTest) {
         const result = await sendEmailViaServerProvider({
           toEmail,
-          subject: `AI Intelligence Daily (${ctx.workspace.name}) — Server Delivery Test`,
+          subject: sanitizeHeaderValue(`AI Intelligence Daily (${ctx.workspace.name}) — Server Delivery Test`),
           textBody: `Server-side automated delivery verified for ${toEmail} (${ctx.workspace.settings.timezone} at ${String(
             ctx.workspace.settings.deliveryHour
           ).padStart(2, '0')}:00).`,
-          htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">AI Intelligence Daily</h2><p style="margin:0;color:#334155;font-size:14px;">Server-side automated delivery verified for <strong>${toEmail}</strong> (${ctx.workspace.settings.timezone} at ${String(
+          htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">AI Intelligence Daily</h2><p style="margin:0;color:#334155;font-size:14px;">Server-side automated delivery verified for <strong>${escapeHtml(toEmail)}</strong> (${escapeHtml(ctx.workspace.settings.timezone)} at ${String(
             ctx.workspace.settings.deliveryHour
           ).padStart(2, '0')}:00).</p></div></div>`,
           preferredProvider: ctx.workspace.settings.emailDeliveryProvider,

@@ -1,12 +1,41 @@
 import crypto from 'node:crypto';
+import { findUserByEmail, findUserById, loadDatabase, mutateDatabase } from './storage.ts';
 import type { WorkspaceRole, WorkspaceUser } from '../shared/types.ts';
 
+export const MIN_SESSION_SECRET_LENGTH = 32;
 const EPHEMERAL_FALLBACK_SECRET = crypto.randomBytes(32).toString('hex');
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
-const revokedTokenIds = new Set<string>();
+let warnedEphemeral = false;
+
+export function assertSessionSecurityConfig(): void {
+  const configured = process.env.SESSION_SECRET?.trim() || '';
+  if (process.env.NODE_ENV === 'production') {
+    if (configured.length < MIN_SESSION_SECRET_LENGTH) {
+      throw new Error(
+        `SESSION_SECRET must be set to at least ${MIN_SESSION_SECRET_LENGTH} characters in production.`
+      );
+    }
+    return;
+  }
+  if (!configured && !warnedEphemeral) {
+    warnedEphemeral = true;
+    console.warn(
+      '[sessionAuth] SESSION_SECRET is not set; using an ephemeral in-memory signing key for development.'
+    );
+  }
+}
 
 function getSigningSecret(): string {
-  return process.env.SESSION_SECRET || EPHEMERAL_FALLBACK_SECRET;
+  const configured = process.env.SESSION_SECRET?.trim() || '';
+  if (process.env.NODE_ENV === 'production') {
+    if (configured.length < MIN_SESSION_SECRET_LENGTH) {
+      throw new Error(
+        `SESSION_SECRET must be set to at least ${MIN_SESSION_SECRET_LENGTH} characters in production.`
+      );
+    }
+    return configured;
+  }
+  return configured || EPHEMERAL_FALLBACK_SECRET;
 }
 
 export function hashPassword(password: string): string {
@@ -38,7 +67,7 @@ export function generateResetToken(): { rawToken: string; tokenHash: string } {
   return { rawToken, tokenHash: hashResetToken(rawToken) };
 }
 
-interface SessionPayload {
+export interface SessionPayload {
   jti: string;
   userId?: string;
   name: string;
@@ -47,10 +76,17 @@ interface SessionPayload {
   hasPassword?: boolean;
   activeWorkspaceId?: string;
   role?: WorkspaceRole;
+  sessionEpoch: number;
   exp: number;
 }
 
-export function createSessionToken(user: WorkspaceUser): string {
+export interface VerifiedSession extends WorkspaceUser {
+  jti: string;
+  sessionEpoch: number;
+  exp: number;
+}
+
+export function createSessionToken(user: WorkspaceUser, sessionEpoch = 0): string {
   const payload: SessionPayload = {
     jti: crypto.randomUUID(),
     userId: user.userId,
@@ -60,6 +96,7 @@ export function createSessionToken(user: WorkspaceUser): string {
     hasPassword: Boolean(user.hasPassword),
     activeWorkspaceId: user.activeWorkspaceId,
     role: user.role,
+    sessionEpoch,
     exp: Date.now() + SESSION_TTL_MS,
   };
   const encodedPayload = Buffer.from(JSON.stringify(payload), 'utf-8').toString('base64url');
@@ -70,7 +107,7 @@ export function createSessionToken(user: WorkspaceUser): string {
   return `${encodedPayload}.${signature}`;
 }
 
-export function verifySessionToken(token: string | undefined): WorkspaceUser | null {
+export function verifySessionSignature(token: string | undefined): VerifiedSession | null {
   if (!token || !token.includes('.')) return null;
   const parts = token.split('.');
   if (parts.length !== 2) return null;
@@ -89,14 +126,17 @@ export function verifySessionToken(token: string | undefined): WorkspaceUser | n
   }
 
   try {
-    const decoded = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf-8')) as SessionPayload;
+    const decoded = JSON.parse(
+      Buffer.from(encodedPayload, 'base64url').toString('utf-8')
+    ) as SessionPayload;
     if (!decoded.jti || !decoded.email || !decoded.exp || decoded.exp < Date.now()) {
       return null;
     }
-    if (revokedTokenIds.has(decoded.jti)) {
-      return null;
-    }
+    const epoch = Number.isInteger(decoded.sessionEpoch) ? decoded.sessionEpoch : 0;
     return {
+      jti: decoded.jti,
+      sessionEpoch: epoch,
+      exp: decoded.exp,
       userId: decoded.userId,
       name: decoded.name || decoded.email.split('@')[0],
       email: decoded.email,
@@ -110,15 +150,50 @@ export function verifySessionToken(token: string | undefined): WorkspaceUser | n
   }
 }
 
-export function revokeSessionToken(token: string | undefined): void {
-  if (!token || !token.includes('.')) return;
-  const [encodedPayload] = token.split('.');
-  try {
-    const decoded = JSON.parse(Buffer.from(encodedPayload, 'base64url').toString('utf-8')) as SessionPayload;
-    if (decoded.jti) {
-      revokedTokenIds.add(decoded.jti);
+/**
+ * Verifies token signature, expiration, durable revocation list, and account
+ * sessionEpoch (invalidated immediately across all instances on password reset/change).
+ */
+export async function verifySessionTokenDurable(
+  token: string | undefined
+): Promise<VerifiedSession | null> {
+  const verified = verifySessionSignature(token);
+  if (!verified) return null;
+
+  const db = await loadDatabase();
+  const isRevoked = db.revokedSessions.some(
+    (entry) => entry.jti === verified.jti && entry.expiresAt > Date.now()
+  );
+  if (isRevoked) return null;
+
+  const account = findUserById(db, verified.userId) || findUserByEmail(db, verified.email);
+  if (account) {
+    const currentEpoch = Number.isInteger(account.sessionEpoch) ? account.sessionEpoch! : 0;
+    if (verified.sessionEpoch !== currentEpoch) {
+      return null;
     }
-  } catch {
-    // ignore malformed token
   }
+
+  return verified;
+}
+
+/**
+ * Persists a revoked session ID durably so logouts remain enforced across
+ * server restarts and horizontally scaled instances sharing storage.
+ */
+export async function revokeSessionTokenDurable(token: string | undefined): Promise<boolean> {
+  const verified = verifySessionSignature(token);
+  if (!verified) return false;
+
+  await mutateDatabase((db) => {
+    const exists = db.revokedSessions.some((entry) => entry.jti === verified.jti);
+    if (!exists) {
+      db.revokedSessions.push({
+        jti: verified.jti,
+        expiresAt: verified.exp,
+        revokedAt: new Date().toISOString(),
+      });
+    }
+  });
+  return true;
 }

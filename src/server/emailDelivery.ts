@@ -1,4 +1,5 @@
 import type { EmailDeliveryProvider, ServerEmailCapabilities } from '../shared/types.ts';
+import { sanitizeHeaderValue } from './security.ts';
 
 export function getServerEmailCapabilities(): ServerEmailCapabilities {
   const sendgridConfigured = Boolean(process.env.SENDGRID_API_KEY?.trim());
@@ -56,6 +57,9 @@ export async function sendEmailViaServerProvider(params: {
     };
   }
 
+  const safeToEmail = sanitizeHeaderValue(params.toEmail);
+  const safeSubject = sanitizeHeaderValue(params.subject);
+
   try {
     if (provider === 'resend') {
       const res = await fetch('https://api.resend.com/emails', {
@@ -66,8 +70,8 @@ export async function sendEmailViaServerProvider(params: {
         },
         body: JSON.stringify({
           from: caps.fromAddress,
-          to: [params.toEmail],
-          subject: params.subject,
+          to: [safeToEmail],
+          subject: safeSubject,
           html: params.htmlBody,
           text: params.textBody,
         }),
@@ -92,9 +96,9 @@ export async function sendEmailViaServerProvider(params: {
           'Content-Type': 'application/json',
         },
         body: JSON.stringify({
-          personalizations: [{ to: [{ email: params.toEmail }] }],
+          personalizations: [{ to: [{ email: safeToEmail }] }],
           from: { email: caps.fromAddress },
-          subject: params.subject,
+          subject: safeSubject,
           content: [
             { type: 'text/plain', value: params.textBody },
             { type: 'text/html', value: params.htmlBody },
@@ -127,8 +131,8 @@ export async function sendEmailViaServerProvider(params: {
       },
       body: JSON.stringify({
         From: caps.fromAddress,
-        To: params.toEmail,
-        Subject: params.subject,
+        To: safeToEmail,
+        Subject: safeSubject,
         HtmlBody: params.htmlBody,
         TextBody: params.textBody,
         MessageStream: 'outbound',
