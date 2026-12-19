@@ -9,6 +9,7 @@ import type {
   AppSettings,
   ArticleRecord,
   CategoryRuleConfig,
+  EmergingTrendReport,
   ExecutionLog,
   SourceRecord,
   WeeklyExecutiveBriefing,
@@ -72,6 +73,7 @@ export interface WorkspaceRecord {
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings: WeeklyExecutiveBriefing[];
+  trendReports: EmergingTrendReport[];
   aiUsage: DailyAiUsageRecord[];
 }
 
@@ -260,6 +262,7 @@ export function createWorkspaceRecord(params: {
     logs: [],
     weeklyInsights: [],
     weeklyBriefings: [],
+    trendReports: [],
     aiUsage: [],
   };
 }
@@ -289,6 +292,7 @@ export function createInitialDatabase(): PersistentDatabase {
         logs: [],
         weeklyInsights: [],
         weeklyBriefings: [],
+        trendReports: [],
         aiUsage: [],
       },
     ],
@@ -374,6 +378,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
         logs: Array.isArray(ws.logs) ? ws.logs : [],
         weeklyInsights: Array.isArray(ws.weeklyInsights) ? ws.weeklyInsights : [],
         weeklyBriefings: Array.isArray(ws.weeklyBriefings) ? ws.weeklyBriefings : [],
+        trendReports: Array.isArray(ws.trendReports) ? ws.trendReports : [],
         aiUsage: Array.isArray(ws.aiUsage) ? ws.aiUsage : [],
       };
     });
@@ -465,6 +470,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
           ? (parsed.weeklyInsights as WeeklyInsightRecord[])
           : [],
         weeklyBriefings: [],
+        trendReports: [],
         aiUsage: [],
       },
     ],

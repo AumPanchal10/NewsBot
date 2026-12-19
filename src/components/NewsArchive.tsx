@@ -374,7 +374,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                           <span className="font-medium text-[#6558F5]">{article.priority}</span>
                           <span aria-hidden="true">·</span>
                           <span
-                            title={relevance.note}
+                            title={`${relevance.note}${relevance.matchedSignals.length > 0 ? ` (Signals: ${relevance.matchedSignals.join(', ')})` : ''}`}
                             className={`font-semibold ${
                               relevance.level === 'High'
                                 ? 'text-[#E11D48]'
@@ -384,6 +384,18 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                             }`}
                           >
                             {relevance.label}
+                          </span>
+                          <span
+                            title={`Stage 1 rule-based confidence: ${relevance.confidenceScore}/100`}
+                            className={
+                              relevance.confidence === 'High'
+                                ? 'text-[#21A67A]'
+                                : relevance.confidence === 'Medium'
+                                  ? 'text-[#64748B]'
+                                  : 'text-[#B45309]'
+                            }
+                          >
+                            ({relevance.confidenceLabel})
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono-tabular">
@@ -548,6 +560,97 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
 
                         {!isAiLoading && analysis && (
                           <div className="space-y-4 text-xs">
+                            {analysis.relevanceAssessment && (
+                              <div className="rounded-md border border-[#E5EAF2] bg-white p-3 space-y-1.5">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="font-semibold text-[#182235]">
+                                    Stage 2 — AI Industry Relevance Assessment
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                                    <span
+                                      className={`font-semibold ${
+                                        analysis.relevanceAssessment.level === 'High'
+                                          ? 'text-[#E11D48]'
+                                          : analysis.relevanceAssessment.level === 'Medium'
+                                            ? 'text-[#6558F5]'
+                                            : 'text-[#64748B]'
+                                      }`}
+                                    >
+                                      {analysis.relevanceAssessment.level} relevance
+                                    </span>
+                                    <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                                    <span className="text-[#475569]">
+                                      {analysis.relevanceAssessment.businessFunction}
+                                    </span>
+                                    <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                                    <span className="text-[#64748B]">
+                                      Confidence: {analysis.relevanceAssessment.confidence}
+                                    </span>
+                                  </div>
+                                </div>
+                                <p className="leading-relaxed text-[#475569]">
+                                  {analysis.relevanceAssessment.explanation}
+                                </p>
+                                <div className="text-[11px] text-[#64748B]">
+                                  <span className="font-semibold text-[#334155]">Evidence: </span>
+                                  “{analysis.relevanceAssessment.evidenceQuote}” —{' '}
+                                  {analysis.relevanceAssessment.sourceUrl ? (
+                                    <a
+                                      href={analysis.relevanceAssessment.sourceUrl}
+                                      target="_blank"
+                                      rel="noreferrer"
+                                      className="underline hover:text-[#182235]"
+                                    >
+                                      {analysis.relevanceAssessment.sourcePublisher}
+                                    </a>
+                                  ) : (
+                                    <span>{analysis.relevanceAssessment.sourcePublisher}</span>
+                                  )}
+                                </div>
+                              </div>
+                            )}
+
+                            {analysis.opportunityRiskAssessment && (
+                              <div className="rounded-md border border-[#E5EAF2] bg-white overflow-hidden">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF2] bg-[#F8FAFC] px-3 py-2">
+                                  <span className="font-semibold text-[#182235]">
+                                    AI Opportunity &amp; Risk Assessment
+                                  </span>
+                                  <span className="text-[11px] text-[#64748B]">
+                                    AI assessment — not confirmed company outcomes
+                                  </span>
+                                </div>
+                                <table className="w-full text-left text-xs">
+                                  <tbody className="divide-y divide-[#F1F5F9]">
+                                    <tr>
+                                      <th className="w-40 px-3 py-2 font-medium text-[#334155]">Business opportunity</th>
+                                      <td className="px-3 py-2 text-[#475569]">{analysis.opportunityRiskAssessment.businessOpportunity}</td>
+                                    </tr>
+                                    <tr>
+                                      <th className="px-3 py-2 font-medium text-[#334155]">Operational impact</th>
+                                      <td className="px-3 py-2 text-[#475569]">{analysis.opportunityRiskAssessment.operationalImpact}</td>
+                                    </tr>
+                                    <tr>
+                                      <th className="px-3 py-2 font-medium text-[#334155]">Financial impact</th>
+                                      <td className="px-3 py-2 text-[#475569]">{analysis.opportunityRiskAssessment.financialImpact}</td>
+                                    </tr>
+                                    <tr>
+                                      <th className="px-3 py-2 font-medium text-[#334155]">Technical feasibility</th>
+                                      <td className="px-3 py-2 text-[#475569]">{analysis.opportunityRiskAssessment.technicalFeasibility}</td>
+                                    </tr>
+                                    <tr>
+                                      <th className="px-3 py-2 font-medium text-[#DC5555]">Risk</th>
+                                      <td className="px-3 py-2 text-[#475569]">{analysis.opportunityRiskAssessment.risk}</td>
+                                    </tr>
+                                    <tr>
+                                      <th className="px-3 py-2 font-medium text-[#334155]">Time horizon</th>
+                                      <td className="px-3 py-2 font-semibold text-[#182235]">{analysis.opportunityRiskAssessment.timeHorizon}</td>
+                                    </tr>
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+
                             <div className="grid gap-3 sm:grid-cols-2">
                               <div>
                                 <div className="font-semibold text-[#182235]">What happened?</div>

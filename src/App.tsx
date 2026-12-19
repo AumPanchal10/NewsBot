@@ -488,6 +488,7 @@ export default function App() {
                 logs={state.logs}
                 weeklyInsights={state.weeklyInsights}
                 weeklyBriefings={state.weeklyBriefings || []}
+                trendReports={state.trendReports || []}
                 canGenerateBriefing={(state.role || 'admin') !== 'viewer'}
                 aiUsage={state.aiUsage}
                 isCollecting={isCollecting}

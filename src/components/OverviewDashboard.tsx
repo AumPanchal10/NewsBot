@@ -1,11 +1,12 @@
 import React, { useMemo, useState } from 'react';
-import { ExternalLink, Loader2, Sparkles } from 'lucide-react';
+import { ExternalLink, Layers, Loader2, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
-import { computeIndustryRelevance } from '../shared/industryRelevance';
+import { computeIndustryRelevance, detectRuleBasedTrends } from '../shared/industryRelevance';
 import type {
   AiUsageSummary,
   AppSettings,
   ArticleRecord,
+  EmergingTrendReport,
   ExecutionLog,
   SourceRecord,
   WeeklyExecutiveBriefing,
@@ -19,6 +20,7 @@ interface OverviewDashboardProps {
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings?: WeeklyExecutiveBriefing[];
+  trendReports?: EmergingTrendReport[];
   canGenerateBriefing?: boolean;
   aiUsage?: AiUsageSummary;
   isCollecting: boolean;
@@ -34,6 +36,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   logs,
   weeklyInsights,
   weeklyBriefings = [],
+  trendReports = [],
   canGenerateBriefing = true,
   aiUsage,
   isCollecting,
@@ -45,10 +48,30 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   const [confirmBriefing, setConfirmBriefing] = useState(false);
   const [briefingError, setBriefingError] = useState<string | null>(null);
   const [latestLocalBriefing, setLatestLocalBriefing] = useState<WeeklyExecutiveBriefing | null>(null);
+
+  const [detectingTrends, setDetectingTrends] = useState(false);
+  const [confirmTrends, setConfirmTrends] = useState(false);
+  const [trendsError, setTrendsError] = useState<string | null>(null);
+  const [latestLocalTrendReport, setLatestLocalTrendReport] = useState<EmergingTrendReport | null>(null);
+  const [trendsViewMode, setTrendsViewMode] = useState<'ai' | 'signals'>(
+    trendReports.length > 0 ? 'ai' : 'signals'
+  );
+
   const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
 
   const activeBriefing = latestLocalBriefing || weeklyBriefings[0] || null;
+  const activeTrendReport = latestLocalTrendReport || trendReports[0] || null;
   const effectiveUsage = localAiUsage || aiUsage;
+
+  const ruleBasedClusters = useMemo(() => {
+    const sevenDaysAgoMs = Date.now() - 7 * 24 * 3600 * 1000;
+    const recent = archive.filter((a) => {
+      const pub = Date.parse(a.publicationDate);
+      return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
+    });
+    const pool = recent.length >= 6 ? recent : archive.slice(0, 60);
+    return detectRuleBasedTrends(pool, { minArticles: 2, maxClusters: 6, maxPerCluster: 5 });
+  }, [archive]);
 
   const handleGenerateBriefing = async () => {
     setConfirmBriefing(false);
@@ -69,6 +92,28 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       onNotify?.(message, 'error');
     } finally {
       setGeneratingBriefing(false);
+    }
+  };
+
+  const handleDetectTrends = async () => {
+    setConfirmTrends(false);
+    setDetectingTrends(true);
+    setTrendsError(null);
+    try {
+      const res = await api.detectTrends();
+      setLatestLocalTrendReport(res.report);
+      setTrendsViewMode('ai');
+      if (res.aiUsage) {
+        setLocalAiUsage(res.aiUsage);
+      }
+      await onRefresh?.();
+      onNotify?.('Emerging trends detected across supporting publishers.', 'success');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to detect emerging trends.';
+      setTrendsError(message);
+      onNotify?.(message, 'error');
+    } finally {
+      setDetectingTrends(false);
     }
   };
   const stats = useMemo(() => {
@@ -433,6 +478,207 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 </ul>
               </div>
             </div>
+          </div>
+        )}
+      </div>
+
+      {/* Emerging Trends & Multi-Publisher Signal Clustering */}
+      <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#182235] inline-flex items-center gap-2">
+              <Layers className="h-4 w-4 text-[#6558F5]" />
+              Emerging Trends
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Groups multi-publisher coverage into executive themes instead of isolated headlines.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1 text-xs">
+              <button
+                type="button"
+                onClick={() => setTrendsViewMode('signals')}
+                className={`rounded-md px-2.5 py-1 font-medium ${
+                  trendsViewMode === 'signals' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
+                }`}
+              >
+                Publisher Signals ({ruleBasedClusters.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTrendsViewMode('ai')}
+                className={`rounded-md px-2.5 py-1 font-medium ${
+                  trendsViewMode === 'ai' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
+                }`}
+              >
+                AI Trend Synthesis
+              </button>
+            </div>
+            {canGenerateBriefing && (
+              <button
+                type="button"
+                onClick={() => setConfirmTrends(true)}
+                disabled={detectingTrends || archive.length < 3 || Boolean(effectiveUsage?.budgetExceeded)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#6558F5]/30 bg-[#F5F4FF] px-3 py-1.5 text-xs font-semibold text-[#6558F5] hover:bg-indigo-100 disabled:opacity-50"
+              >
+                {detectingTrends ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5" />
+                )}
+                {detectingTrends
+                  ? 'Detecting…'
+                  : activeTrendReport
+                    ? 'Refresh AI Trends'
+                    : 'Detect Trends with AI'}
+              </button>
+            )}
+          </div>
+        </div>
+
+        {confirmTrends && !detectingTrends && (
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#6558F5]/30 bg-[#F5F4FF] px-3.5 py-2.5 text-xs text-[#182235]">
+            <div>
+              <strong>Run AI trend detection across recent coverage?</strong>
+              <span className="ml-1.5 text-[#475569]">
+                Clusters up to 24 high-signal articles by theme and uses 1 daily workspace AI request.
+              </span>
+            </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmTrends(false)}
+                className="rounded-md border border-[#E5EAF2] bg-white px-2.5 py-1 font-medium text-[#334155] hover:bg-slate-50"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleDetectTrends}
+                className="rounded-md bg-[#6558F5] px-2.5 py-1 font-semibold text-white hover:bg-[#5446E6]"
+              >
+                Confirm &amp; Detect
+              </button>
+            </div>
+          </div>
+        )}
+
+        {trendsError && (
+          <div className="rounded-lg border border-[#DC5555]/30 bg-red-50 px-3.5 py-2.5 text-xs text-[#991B1B]">
+            {trendsError}
+          </div>
+        )}
+
+        {trendsViewMode === 'ai' ? (
+          activeTrendReport ? (
+            <div className="space-y-4 border-t border-[#E5EAF2] pt-4 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[#64748B]">
+                <span>
+                  Period: <strong className="text-[#182235]">{activeTrendReport.periodLabel}</strong> ·{' '}
+                  {activeTrendReport.articleCountAnalyzed} articles grouped · AI-generated synthesis (verify via source links)
+                </span>
+                <span className="font-mono-tabular">
+                  Generated {new Date(activeTrendReport.generatedAt).toLocaleString()}
+                </span>
+              </div>
+              <div className="grid gap-4 lg:grid-cols-2">
+                {activeTrendReport.trends.map((trend) => (
+                  <div
+                    key={trend.trendId}
+                    className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-2.5"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div>
+                        <div className="text-sm font-semibold text-[#182235]">{trend.title}</div>
+                        <div className="mt-0.5 text-[11px] text-[#64748B]">
+                          {trend.businessArea} · {trend.publisherCount}{' '}
+                          {trend.publisherCount === 1 ? 'publisher' : 'publishers'} ·{' '}
+                          {trend.articleCount} {trend.articleCount === 1 ? 'article' : 'articles'}
+                        </div>
+                      </div>
+                      <span className="text-[11px] font-semibold text-[#6558F5]">
+                        {trend.timeHorizon}
+                      </span>
+                    </div>
+                    <p className="leading-relaxed text-[#475569]">{trend.summary}</p>
+                    <div className="text-[11px] text-[#334155]">
+                      <span className="font-semibold text-[#182235]">Why it matters: </span>
+                      {trend.whyItMatters}
+                    </div>
+                    <div className="border-t border-[#E5EAF2] pt-2 space-y-1">
+                      <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
+                        Supporting coverage
+                      </div>
+                      <ul className="space-y-1">
+                        {trend.supportingArticles.map((sa) => (
+                          <li key={sa.sourceArticleId} className="truncate">
+                            <a
+                              href={sa.articleUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="inline-flex max-w-full items-center gap-1 text-[#182235] hover:text-[#6558F5]"
+                            >
+                              <span className="truncate">
+                                <span className="font-medium text-[#64748B]">{sa.publisher}:</span>{' '}
+                                {sa.headline}
+                              </span>
+                              <ExternalLink className="h-3 w-3 shrink-0" />
+                            </a>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          ) : (
+            <p className="border-t border-[#E5EAF2] pt-4 text-xs text-[#64748B]">
+              No AI trend synthesis saved yet. Use <strong>Publisher Signals</strong> for instant zero-cost grouping, or click <strong>Detect Trends with AI</strong> to synthesize themes across supporting coverage.
+            </p>
+          )
+        ) : ruleBasedClusters.length === 0 ? (
+          <p className="border-t border-[#E5EAF2] pt-4 text-xs text-[#64748B]">
+            Collect more recent articles to reveal multi-publisher topic clusters.
+          </p>
+        ) : (
+          <div className="grid gap-4 border-t border-[#E5EAF2] pt-4 text-xs lg:grid-cols-2">
+            {ruleBasedClusters.map((cluster) => (
+              <div
+                key={cluster.clusterId}
+                className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-2"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <div className="text-sm font-semibold text-[#182235]">{cluster.title}</div>
+                  <div className="font-mono-tabular text-[11px] font-semibold text-[#6558F5]">
+                    {cluster.publisherCount} {cluster.publisherCount === 1 ? 'publisher' : 'publishers'} ·{' '}
+                    {cluster.articleCount} {cluster.articleCount === 1 ? 'story' : 'stories'}
+                  </div>
+                </div>
+                <div className="text-[11px] text-[#64748B]">
+                  Sources: {cluster.publishers.join(', ')}
+                </div>
+                <ul className="border-t border-[#E5EAF2] pt-2 space-y-1">
+                  {cluster.articles.slice(0, 4).map((sa) => (
+                    <li key={sa.sourceArticleId} className="truncate">
+                      <a
+                        href={sa.articleUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="inline-flex max-w-full items-center gap-1 text-[#182235] hover:text-[#6558F5]"
+                      >
+                        <span className="truncate">
+                          <span className="font-medium text-[#64748B]">{sa.publisher}:</span>{' '}
+                          {sa.headline}
+                        </span>
+                        <ExternalLink className="h-3 w-3 shrink-0" />
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            ))}
           </div>
         )}
       </div>

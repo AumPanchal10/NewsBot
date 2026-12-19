@@ -5,10 +5,12 @@ import type {
   ArticleRecord,
   CategoryRuleConfig,
   DigestPayload,
+  EmergingTrendReport,
   ExecutionLog,
   HealthCheckReport,
   PrimaryCategory,
   RegionCode,
+  RuleBasedTrendCluster,
   ServerEmailCapabilities,
   SourceGroupCode,
   SourceRecord,
@@ -28,6 +30,7 @@ export interface BootstrapResponse {
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings?: WeeklyExecutiveBriefing[];
+  trendReports?: EmergingTrendReport[];
   isCollecting: boolean;
   activeWorkspaceId: string;
   activeWorkspaceName: string;
@@ -332,6 +335,23 @@ export const api = {
       briefings: WeeklyExecutiveBriefing[];
       aiUsage?: AiUsageSummary;
     }>('/api/briefing/weekly', {
+      method: 'POST',
+    }),
+
+  getTrends: () =>
+    requestJson<{
+      trendReports: EmergingTrendReport[];
+      ruleBasedClusters: RuleBasedTrendCluster[];
+      geminiConfigured: boolean;
+      aiUsage?: AiUsageSummary;
+    }>('/api/trends'),
+
+  detectTrends: () =>
+    requestJson<{
+      report: EmergingTrendReport;
+      trendReports: EmergingTrendReport[];
+      aiUsage?: AiUsageSummary;
+    }>('/api/trends/detect', {
       method: 'POST',
     }),
 };

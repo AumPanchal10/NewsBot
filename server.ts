@@ -7,9 +7,11 @@ import { createServer as createViteServer } from 'vite';
 import {
   AiInsightError,
   analyzeArticleWithGemini,
+  detectTrendsWithGemini,
   generateWeeklyBriefingWithGemini,
   isGeminiConfigured,
 } from './src/server/aiInsights.ts';
+import { detectRuleBasedTrends } from './src/shared/industryRelevance.ts';
 import { buildDailyDigest } from './src/server/digestBuilder.ts';
 import { getServerEmailCapabilities, sendEmailViaServerProvider } from './src/server/emailDelivery.ts';
 import { validateFeedEndpoint } from './src/server/feedEngine.ts';
@@ -97,6 +99,15 @@ const inFlightWeeklyBriefings = new Map<
   Promise<{
     briefing: Awaited<ReturnType<typeof generateWeeklyBriefingWithGemini>>['briefing'];
     briefings: NonNullable<WorkspaceRecord['weeklyBriefings']>;
+    aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
+  }>
+>();
+
+const inFlightTrendReports = new Map<
+  string,
+  Promise<{
+    report: Awaited<ReturnType<typeof detectTrendsWithGemini>>['report'];
+    reports: NonNullable<WorkspaceRecord['trendReports']>;
     aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
   }>
 >();
@@ -944,6 +955,7 @@ async function startServer() {
         logs: ctx.workspace.logs,
         weeklyInsights: ctx.workspace.weeklyInsights,
         weeklyBriefings: ctx.workspace.weeklyBriefings || [],
+        trendReports: ctx.workspace.trendReports || [],
         isCollecting: isCollectionLocked(ctx.workspace.workspaceId),
         activeWorkspaceId: ctx.workspace.workspaceId,
         activeWorkspaceName: ctx.workspace.name,
@@ -1431,6 +1443,126 @@ async function startServer() {
       }
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to generate weekly briefing.',
+      });
+    }
+  });
+
+  // List saved AI trend reports and zero-cost rule-based clusters
+  app.get('/api/trends', async (req: AuthedRequest, res) => {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    const nowMs = Date.now();
+    const sevenDaysAgoMs = nowMs - 7 * 24 * 3600 * 1000;
+    const recent = ctx.workspace.archive.filter((a) => {
+      const pub = Date.parse(a.publicationDate);
+      return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
+    });
+    const pool = recent.length >= 6 ? recent : ctx.workspace.archive.slice(0, 60);
+    return res.json({
+      trendReports: ctx.workspace.trendReports || [],
+      ruleBasedClusters: detectRuleBasedTrends(pool, { minArticles: 2, maxClusters: 6, maxPerCluster: 5 }),
+      geminiConfigured: isGeminiConfigured(),
+      aiUsage: getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId),
+    });
+  });
+
+  // Detect multi-publisher emerging trends with AI (Editor or Admin)
+  app.post('/api/trends/detect', async (req: AuthedRequest, res) => {
+    try {
+      const ctx = await resolveContext(req, res, ['admin', 'editor']);
+      if (!ctx) return;
+
+      const lockKey = ctx.workspace.workspaceId;
+      if (inFlightTrendReports.has(lockKey)) {
+        return res.status(409).json({
+          error: 'Trend detection is already running for this workspace. Please wait a moment.',
+        });
+      }
+
+      const quota = checkWorkspaceAiQuota(ctx.workspace, ctx.account.userId);
+      if (!quota.allowed) {
+        return res.status(429).json({ error: quota.reason, aiUsage: quota.summary });
+      }
+
+      const userAllowed = await checkRateLimit(
+        `ai-trends-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
+        6,
+        15 * 60 * 1000
+      );
+      if (!userAllowed) {
+        return res.status(429).json({
+          error: 'Trend detection limit reached for your account. Please try again shortly.',
+          aiUsage: quota.summary,
+        });
+      }
+
+      const wsAllowed = await checkRateLimit(
+        `ai-trends-ws:${ctx.workspace.workspaceId}`,
+        10,
+        15 * 60 * 1000
+      );
+      if (!wsAllowed) {
+        return res.status(429).json({
+          error: 'Workspace trend detection limit reached temporarily. Please try again shortly.',
+          aiUsage: quota.summary,
+        });
+      }
+
+      const nowMs = Date.now();
+      const sevenDaysAgoMs = nowMs - 7 * 24 * 3600 * 1000;
+      const recent = ctx.workspace.archive.filter((a) => {
+        const pub = Date.parse(a.publicationDate);
+        return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
+      });
+      const pool = recent.length >= 6 ? recent : ctx.workspace.archive.slice(0, 24);
+      const startLabel = new Date(sevenDaysAgoMs).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+      });
+      const endLabel = new Date(nowMs).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      const periodLabel = `${startLabel} – ${endLabel}`;
+
+      const work = (async () => {
+        const { report, usage } = await detectTrendsWithGemini(pool, periodLabel);
+        const savedReports = await mutateDatabase((db) => {
+          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+          if (!ws) return [];
+          if (!Array.isArray(ws.trendReports)) ws.trendReports = [];
+          ws.trendReports.unshift(report);
+          ws.trendReports = ws.trendReports.slice(0, 10);
+          return [...ws.trendReports];
+        });
+        const updatedUsage = await recordWorkspaceAiUsage(
+          ctx.workspace.workspaceId,
+          ctx.account.userId,
+          usage
+        );
+        return { report, reports: savedReports, aiUsage: updatedUsage };
+      })();
+
+      inFlightTrendReports.set(lockKey, work);
+      try {
+        const result = await work;
+        return res.status(201).json({
+          report: result.report,
+          trendReports: result.reports,
+          aiUsage: result.aiUsage || quota.summary,
+        });
+      } finally {
+        if (inFlightTrendReports.get(lockKey) === work) {
+          inFlightTrendReports.delete(lockKey);
+        }
+      }
+    } catch (err) {
+      if (err instanceof AiInsightError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to detect emerging trends.',
       });
     }
   });

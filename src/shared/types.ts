@@ -84,17 +84,47 @@ export type IndustryRelevanceArea =
   | 'research'
   | 'technology';
 
+export type RelevanceConfidence = 'High' | 'Medium' | 'Low';
+
+export type AssessmentTimeHorizon = 'Immediate' | 'Medium-term' | 'Long-term';
+
 export interface IndustryRelevanceInfo {
   level: 'High' | 'Medium' | 'Low';
   area: IndustryRelevanceArea;
   label: string;
   note: string;
+  confidence: RelevanceConfidence;
+  confidenceScore: number;
+  confidenceLabel: string;
+  matchedSignals: string[];
+  stage: 'rule-based';
+}
+
+export interface Stage2RelevanceAssessment {
+  level: 'High' | 'Medium' | 'Low';
+  confidence: RelevanceConfidence;
+  businessFunction: string;
+  explanation: string;
+  evidenceQuote: string;
+  sourcePublisher: string;
+  sourceUrl: string;
+}
+
+export interface OpportunityRiskAssessment {
+  businessOpportunity: string;
+  operationalImpact: string;
+  financialImpact: string;
+  technicalFeasibility: string;
+  risk: string;
+  timeHorizon: AssessmentTimeHorizon;
 }
 
 export interface ArticleAiAnalysis {
   analyzedAt: string;
   model: string;
   isAiGenerated?: true;
+  relevanceAssessment?: Stage2RelevanceAssessment;
+  opportunityRiskAssessment?: OpportunityRiskAssessment;
   whyItMatters: {
     whatHappened: string;
     whyItMatters: string;
@@ -129,6 +159,47 @@ export interface WeeklyExecutiveBriefing {
   industryImplications: string[];
   notableCompanyAnnouncements: string[];
   discussionQuestions: string[];
+}
+
+export interface TrendSupportingArticle {
+  sourceArticleId: string;
+  headline: string;
+  publisher: string;
+  articleUrl: string;
+  publicationDate: string;
+}
+
+export interface EmergingTrendItem {
+  trendId: string;
+  title: string;
+  businessArea: string;
+  summary: string;
+  whyItMatters: string;
+  timeHorizon: AssessmentTimeHorizon;
+  articleCount: number;
+  publisherCount: number;
+  publishers: string[];
+  supportingArticles: TrendSupportingArticle[];
+}
+
+export interface EmergingTrendReport {
+  reportId: string;
+  generatedAt: string;
+  model: string;
+  isAiGenerated: true;
+  periodLabel: string;
+  articleCountAnalyzed: number;
+  trends: EmergingTrendItem[];
+}
+
+export interface RuleBasedTrendCluster {
+  clusterId: string;
+  title: string;
+  area: IndustryRelevanceArea;
+  articleCount: number;
+  publisherCount: number;
+  publishers: string[];
+  articles: TrendSupportingArticle[];
 }
 
 export interface AiUsageSummary {
