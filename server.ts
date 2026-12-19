@@ -49,6 +49,7 @@ import {
   linkUserMembershipAndEnsureWorkspace,
   loadDatabase,
   mutateDatabase,
+  recordWorkspaceAiFailure,
   recordWorkspaceAiUsage,
   resolveWorkspaceForSession,
   type AuthAccountRecord,
@@ -1295,20 +1296,30 @@ async function startServer() {
       }
 
       const work = (async () => {
-        const { analysis, usage } = await analyzeArticleWithGemini(article);
-        await mutateDatabase((db) => {
-          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
-          const target = ws?.archive.find((a) => a.articleId === article.articleId);
-          if (target) {
-            target.aiAnalysis = analysis;
-          }
-        });
-        const updatedUsage = await recordWorkspaceAiUsage(
-          ctx.workspace.workspaceId,
-          ctx.account.userId,
-          usage
-        );
-        return { articleId: article.articleId, aiAnalysis: analysis, aiUsage: updatedUsage };
+        try {
+          const { analysis, usage } = await analyzeArticleWithGemini(article);
+          await mutateDatabase((db) => {
+            const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+            const target = ws?.archive.find((a) => a.articleId === article.articleId);
+            if (target) {
+              target.aiAnalysis = analysis;
+            }
+          });
+          const updatedUsage = await recordWorkspaceAiUsage(
+            ctx.workspace.workspaceId,
+            ctx.account.userId,
+            usage
+          );
+          return { articleId: article.articleId, aiAnalysis: analysis, aiUsage: updatedUsage };
+        } catch (workErr) {
+          const timedOut = workErr instanceof AiInsightError && workErr.code === 'TIMEOUT';
+          await recordWorkspaceAiFailure(
+            ctx.workspace.workspaceId,
+            'article_analysis',
+            timedOut
+          ).catch(() => {});
+          throw workErr;
+        }
       })();
 
       inFlightArticleAnalyses.set(lockKey, work);
@@ -1326,6 +1337,7 @@ async function startServer() {
         }
       }
     } catch (err) {
+      if (res.headersSent) return;
       if (err instanceof AiInsightError) {
         return res.status(err.statusCode).json({ error: err.message });
       }
@@ -1406,38 +1418,61 @@ async function startServer() {
       });
       const periodLabel = `${startLabel} – ${endLabel}`;
 
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onClose);
+
       const work = (async () => {
-        const { briefing, usage } = await generateWeeklyBriefingWithGemini(pool, periodLabel);
-        const savedBriefings = await mutateDatabase((db) => {
-          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
-          if (!ws) return [];
-          if (!Array.isArray(ws.weeklyBriefings)) ws.weeklyBriefings = [];
-          ws.weeklyBriefings.unshift(briefing);
-          ws.weeklyBriefings = ws.weeklyBriefings.slice(0, 10);
-          return [...ws.weeklyBriefings];
-        });
-        const updatedUsage = await recordWorkspaceAiUsage(
-          ctx.workspace.workspaceId,
-          ctx.account.userId,
-          usage
-        );
-        return { briefing, briefings: savedBriefings, aiUsage: updatedUsage };
+        try {
+          const { briefing, usage } = await generateWeeklyBriefingWithGemini(pool, periodLabel, {
+            signal: abortController.signal,
+          });
+          const savedBriefings = await mutateDatabase((db) => {
+            const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+            if (!ws) return [];
+            if (!Array.isArray(ws.weeklyBriefings)) ws.weeklyBriefings = [];
+            ws.weeklyBriefings.unshift(briefing);
+            ws.weeklyBriefings = ws.weeklyBriefings.slice(0, 10);
+            return [...ws.weeklyBriefings];
+          });
+          const updatedUsage = await recordWorkspaceAiUsage(
+            ctx.workspace.workspaceId,
+            ctx.account.userId,
+            usage
+          );
+          return { briefing, briefings: savedBriefings, aiUsage: updatedUsage };
+        } catch (workErr) {
+          const timedOut = workErr instanceof AiInsightError && workErr.code === 'TIMEOUT';
+          await recordWorkspaceAiFailure(
+            ctx.workspace.workspaceId,
+            'weekly_briefing',
+            timedOut
+          ).catch(() => {});
+          throw workErr;
+        }
       })();
 
       inFlightWeeklyBriefings.set(lockKey, work);
       try {
         const result = await work;
+        if (res.writableEnded) return;
         return res.status(201).json({
           briefing: result.briefing,
           briefings: result.briefings,
           aiUsage: result.aiUsage || quota.summary,
         });
       } finally {
+        res.off('close', onClose);
         if (inFlightWeeklyBriefings.get(lockKey) === work) {
           inFlightWeeklyBriefings.delete(lockKey);
         }
       }
     } catch (err) {
+      if (res.writableEnded || res.headersSent) return;
       if (err instanceof AiInsightError) {
         return res.status(err.statusCode).json({ error: err.message });
       }
@@ -1526,38 +1561,61 @@ async function startServer() {
       });
       const periodLabel = `${startLabel} – ${endLabel}`;
 
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onClose);
+
       const work = (async () => {
-        const { report, usage } = await detectTrendsWithGemini(pool, periodLabel);
-        const savedReports = await mutateDatabase((db) => {
-          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
-          if (!ws) return [];
-          if (!Array.isArray(ws.trendReports)) ws.trendReports = [];
-          ws.trendReports.unshift(report);
-          ws.trendReports = ws.trendReports.slice(0, 10);
-          return [...ws.trendReports];
-        });
-        const updatedUsage = await recordWorkspaceAiUsage(
-          ctx.workspace.workspaceId,
-          ctx.account.userId,
-          usage
-        );
-        return { report, reports: savedReports, aiUsage: updatedUsage };
+        try {
+          const { report, usage } = await detectTrendsWithGemini(pool, periodLabel, {
+            signal: abortController.signal,
+          });
+          const savedReports = await mutateDatabase((db) => {
+            const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+            if (!ws) return [];
+            if (!Array.isArray(ws.trendReports)) ws.trendReports = [];
+            ws.trendReports.unshift(report);
+            ws.trendReports = ws.trendReports.slice(0, 10);
+            return [...ws.trendReports];
+          });
+          const updatedUsage = await recordWorkspaceAiUsage(
+            ctx.workspace.workspaceId,
+            ctx.account.userId,
+            usage
+          );
+          return { report, reports: savedReports, aiUsage: updatedUsage };
+        } catch (workErr) {
+          const timedOut = workErr instanceof AiInsightError && workErr.code === 'TIMEOUT';
+          await recordWorkspaceAiFailure(
+            ctx.workspace.workspaceId,
+            'trend_detection',
+            timedOut
+          ).catch(() => {});
+          throw workErr;
+        }
       })();
 
       inFlightTrendReports.set(lockKey, work);
       try {
         const result = await work;
+        if (res.writableEnded) return;
         return res.status(201).json({
           report: result.report,
           trendReports: result.reports,
           aiUsage: result.aiUsage || quota.summary,
         });
       } finally {
+        res.off('close', onClose);
         if (inFlightTrendReports.get(lockKey) === work) {
           inFlightTrendReports.delete(lockKey);
         }
       }
     } catch (err) {
+      if (res.writableEnded || res.headersSent) return;
       if (err instanceof AiInsightError) {
         return res.status(err.statusCode).json({ error: err.message });
       }

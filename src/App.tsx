@@ -33,11 +33,9 @@ interface ToastMessage {
 }
 
 const PAGE_TITLES: Record<NavPage, string> = {
-  overview: 'Overview',
-  sources: 'Source Library',
-  categories: 'Categories & Rules',
-  digest: 'Digest Preview',
-  archive: 'News Archive',
+  today: 'Today',
+  explore: 'Explore',
+  saved: 'Saved',
   settings: 'Settings',
   wizard: 'Initial Setup',
 };
@@ -71,6 +69,8 @@ export default function App() {
   const [state, setState] = useState<BootstrapResponse | null>(null);
   const [loadingWorkspace, setLoadingWorkspace] = useState(false);
   const [activePage, setActivePage] = useState<NavPage>('wizard');
+  const [todaySubTab, setTodaySubTab] = useState<'overview' | 'briefing'>('overview');
+  const [exploreSubTab, setExploreSubTab] = useState<'articles' | 'sources' | 'categories'>('articles');
   const [holdingWizardCompleteCard, setHoldingWizardCompleteCard] = useState(false);
   const [tourOpen, setTourOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -190,7 +190,7 @@ export default function App() {
         setActivePage('wizard');
         setTourOpen(false);
       } else {
-        setActivePage('overview');
+        setActivePage('today');
         setTourOpen(!data.settings.walkthroughCompleted);
       }
     } finally {
@@ -291,7 +291,7 @@ export default function App() {
 
   const handleCompleteWizardToDashboard = () => {
     setHoldingWizardCompleteCard(false);
-    setActivePage('overview');
+    setActivePage('today');
     if (state && !state.settings.walkthroughCompleted) {
       setTourOpen(true);
     }
@@ -315,7 +315,7 @@ export default function App() {
       return;
     }
     if (page === 'wizard' && state?.settings.setupCompleted) {
-      setActivePage('overview');
+      setActivePage('today');
       return;
     }
     setHoldingWizardCompleteCard(false);
@@ -404,7 +404,7 @@ export default function App() {
   const resolvedPage: NavPage = !state.settings.setupCompleted
     ? 'wizard'
     : activePage === 'wizard' && !holdingWizardCompleteCard
-      ? 'overview'
+      ? 'today'
       : activePage;
 
   const canCollect = (state.role || 'admin') !== 'viewer';
@@ -480,56 +480,139 @@ export default function App() {
               />
             )}
 
-            {resolvedPage === 'overview' && (
-              <OverviewDashboard
-                settings={state.settings}
-                sources={state.sources}
-                archive={state.archive}
-                logs={state.logs}
-                weeklyInsights={state.weeklyInsights}
-                weeklyBriefings={state.weeklyBriefings || []}
-                trendReports={state.trendReports || []}
-                canGenerateBriefing={(state.role || 'admin') !== 'viewer'}
-                aiUsage={state.aiUsage}
-                isCollecting={isCollecting}
-                onRunCollection={handleRunCollection}
-                onRefresh={refreshState}
-                onNotify={notify}
-              />
+            {resolvedPage === 'today' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center gap-1 border-b border-[#E5EAF2] pb-2">
+                  <button
+                    type="button"
+                    onClick={() => setTodaySubTab('overview')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      todaySubTab === 'overview'
+                        ? 'bg-white text-[#182235] shadow-sm border border-[#E5EAF2]'
+                        : 'text-[#64748B] hover:text-[#182235]'
+                    }`}
+                  >
+                    Overview &amp; Trends
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setTodaySubTab('briefing')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      todaySubTab === 'briefing'
+                        ? 'bg-white text-[#182235] shadow-sm border border-[#E5EAF2]'
+                        : 'text-[#64748B] hover:text-[#182235]'
+                    }`}
+                  >
+                    Daily Briefing
+                  </button>
+                </div>
+
+                {todaySubTab === 'overview' ? (
+                  <OverviewDashboard
+                    settings={state.settings}
+                    sources={state.sources}
+                    archive={state.archive}
+                    logs={state.logs}
+                    weeklyInsights={state.weeklyInsights}
+                    weeklyBriefings={state.weeklyBriefings || []}
+                    trendReports={state.trendReports || []}
+                    canGenerateBriefing={(state.role || 'admin') !== 'viewer'}
+                    aiUsage={state.aiUsage}
+                    isCollecting={isCollecting}
+                    onRunCollection={handleRunCollection}
+                    onRefresh={refreshState}
+                    onNotify={notify}
+                  />
+                ) : (
+                  <DigestPreview
+                    settings={state.settings}
+                    emailCapabilities={state.emailCapabilities || authMeta.emailCapabilities}
+                    accessToken={accessToken}
+                    onRefresh={refreshState}
+                    onNotify={notify}
+                  />
+                )}
+              </div>
             )}
 
-            {resolvedPage === 'sources' && (
-              <SourceLibrary
-                sources={state.sources}
-                onRefresh={refreshState}
-                onNotify={notify}
-              />
+            {resolvedPage === 'explore' && (
+              <div className="space-y-5">
+                <div className="flex flex-wrap items-center gap-1 border-b border-[#E5EAF2] pb-2">
+                  <button
+                    type="button"
+                    onClick={() => setExploreSubTab('articles')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      exploreSubTab === 'articles'
+                        ? 'bg-white text-[#182235] shadow-sm border border-[#E5EAF2]'
+                        : 'text-[#64748B] hover:text-[#182235]'
+                    }`}
+                  >
+                    Articles &amp; AI Analysis ({state.archive.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExploreSubTab('sources')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      exploreSubTab === 'sources'
+                        ? 'bg-white text-[#182235] shadow-sm border border-[#E5EAF2]'
+                        : 'text-[#64748B] hover:text-[#182235]'
+                    }`}
+                  >
+                    Sources ({state.sources.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setExploreSubTab('categories')}
+                    className={`rounded-md px-3 py-1.5 text-xs font-semibold transition-colors ${
+                      exploreSubTab === 'categories'
+                        ? 'bg-white text-[#182235] shadow-sm border border-[#E5EAF2]'
+                        : 'text-[#64748B] hover:text-[#182235]'
+                    }`}
+                  >
+                    Categories &amp; Rules
+                  </button>
+                </div>
+
+                {exploreSubTab === 'articles' && (
+                  <NewsArchive
+                    archive={state.archive}
+                    weeklyInsights={state.weeklyInsights}
+                    canRunAi={(state.role || 'admin') !== 'viewer'}
+                    geminiConfigured={Boolean(state.geminiConfigured)}
+                    aiUsage={state.aiUsage}
+                    mode="archive"
+                    onRefresh={refreshState}
+                    onNotify={notify}
+                  />
+                )}
+
+                {exploreSubTab === 'sources' && (
+                  <SourceLibrary
+                    sources={state.sources}
+                    onRefresh={refreshState}
+                    onNotify={notify}
+                  />
+                )}
+
+                {exploreSubTab === 'categories' && (
+                  <CategoryManager
+                    categories={state.categories}
+                    onRefresh={refreshState}
+                    onNotify={notify}
+                  />
+                )}
+              </div>
             )}
 
-            {resolvedPage === 'categories' && (
-              <CategoryManager
-                categories={state.categories}
-                onRefresh={refreshState}
-                onNotify={notify}
-              />
-            )}
-
-            {resolvedPage === 'digest' && (
-              <DigestPreview
-                settings={state.settings}
-                emailCapabilities={state.emailCapabilities || authMeta.emailCapabilities}
-                accessToken={accessToken}
-                onRefresh={refreshState}
-                onNotify={notify}
-              />
-            )}
-
-            {resolvedPage === 'archive' && (
+            {resolvedPage === 'saved' && (
               <NewsArchive
                 archive={state.archive}
                 weeklyInsights={state.weeklyInsights}
                 canRunAi={(state.role || 'admin') !== 'viewer'}
+                geminiConfigured={Boolean(state.geminiConfigured)}
                 aiUsage={state.aiUsage}
+                mode="insights"
+                discussionQuestions={state.weeklyBriefings?.[0]?.discussionQuestions || []}
                 onRefresh={refreshState}
                 onNotify={notify}
               />
@@ -552,7 +635,8 @@ export default function App() {
                 onGoogleSignOut={handleGoogleSignOut}
                 onRefresh={refreshState}
                 onReplayTour={() => {
-                  setActivePage('overview');
+                  setActivePage('today');
+                  setTodaySubTab('overview');
                   setTourOpen(true);
                 }}
                 onNotify={notify}

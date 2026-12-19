@@ -12,9 +12,9 @@ interface TourStep {
 const TOUR_STEPS: TourStep[] = [
   {
     selector: '[data-tour="sidebar-nav"]',
-    title: 'Workspace Navigation',
+    title: 'Four Focused Areas',
     description:
-      'Use this sidebar to move between your daily Overview, Source Library, Categories, Digest Preview, News Archive, and Settings.',
+      'Navigate cleanly between Today (briefing & trends), Explore (search, sources & AI analysis), Saved (bookmarks & insights), and Settings.',
     requiresMobileDrawer: true,
     preferredPlacement: 'right',
   },
@@ -22,31 +22,31 @@ const TOUR_STEPS: TourStep[] = [
     selector: '[data-tour="collect-btn"]',
     title: 'Collect Latest News Anytime',
     description:
-      'Click Collect Now whenever you want to fetch fresh updates across AI labs, Media Tech, Major Studios, LinkedIn, and Confluence.',
+      'Click Collect Now whenever you want to fetch fresh updates across AI labs, Media Tech, Major Studios, and custom feeds.',
     requiresMobileDrawer: false,
     preferredPlacement: 'bottom',
   },
   {
-    selector: '[data-tour="nav-digest"]',
-    title: 'Daily Digest Preview',
+    selector: '[data-tour="nav-explore"]',
+    title: 'Explore News, Sources & Rules',
     description:
-      'Open Digest Preview to read top stories in clean Briefing Cards, inspect the email layout, or send the briefing directly via Gmail.',
+      'Search historical articles, inspect cached or fresh AI analysis, manage your source library, and tune category rules inside Explore.',
     requiresMobileDrawer: true,
     preferredPlacement: 'right',
   },
   {
-    selector: '[data-tour="nav-archive"]',
-    title: 'News Archive & Weekly Insights',
+    selector: '[data-tour="nav-saved"]',
+    title: 'Saved Articles & Discussion Topics',
     description:
-      'Browse, filter, recategorize, and bookmark important stories in the News Archive for your team brainstorming sessions.',
+      'Review bookmarked stories, weekly insights, and discussion questions collected from your executive briefings.',
     requiresMobileDrawer: true,
     preferredPlacement: 'right',
   },
   {
     selector: '[data-tour="nav-settings"]',
-    title: 'Settings & Execution Logs',
+    title: 'Settings & Integrations',
     description:
-      'Your initial setup is complete and hidden. Adjust your password, schedule, optional Google Workspace link, and pipeline Execution Logs here.',
+      'Adjust briefing preferences, email schedule, optional Google Workspace link, team roles, and advanced configuration here.',
     requiresMobileDrawer: true,
     preferredPlacement: 'right',
   },

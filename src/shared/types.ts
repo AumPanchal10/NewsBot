@@ -202,6 +202,19 @@ export interface RuleBasedTrendCluster {
   articles: TrendSupportingArticle[];
 }
 
+export type AiOperationType = 'article_analysis' | 'weekly_briefing' | 'trend_detection';
+
+export interface AiOperationUsageSummary {
+  requests: number;
+  failedRequests: number;
+  timedOutRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  avgDurationMs: number;
+}
+
 export interface AiUsageSummary {
   dateKey: string;
   requestsToday: number;
@@ -215,6 +228,9 @@ export interface AiUsageSummary {
   dailyBudgetUsd: number;
   tokensEstimated: boolean;
   budgetExceeded: boolean;
+  failedRequests?: number;
+  timedOutRequests?: number;
+  byOperation?: Partial<Record<AiOperationType, AiOperationUsageSummary>>;
 }
 
 export interface CategoryRuleConfig {

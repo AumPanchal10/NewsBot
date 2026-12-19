@@ -1,26 +1,22 @@
 import React, { useState } from 'react';
 import {
-  Archive,
+  Bookmark,
   Building2,
   Compass,
-  FolderKanban,
-  LayoutDashboard,
   Lock,
   LogOut,
-  Mail,
   Plus,
-  Rss,
+  Search,
   Settings,
+  Sun,
   X,
 } from 'lucide-react';
 import type { WorkspaceSummary, WorkspaceUser } from '../shared/types';
 
 export type NavPage =
-  | 'overview'
-  | 'sources'
-  | 'categories'
-  | 'digest'
-  | 'archive'
+  | 'today'
+  | 'explore'
+  | 'saved'
   | 'settings'
   | 'wizard';
 
@@ -40,11 +36,9 @@ interface SidebarProps {
 }
 
 const PORTAL_ITEMS: Array<{ id: NavPage; label: string; icon: React.ComponentType<{ className?: string }> }> = [
-  { id: 'overview', label: 'Overview', icon: LayoutDashboard },
-  { id: 'sources', label: 'Source Library', icon: Rss },
-  { id: 'categories', label: 'Categories & Rules', icon: FolderKanban },
-  { id: 'digest', label: 'Digest Preview', icon: Mail },
-  { id: 'archive', label: 'News Archive', icon: Archive },
+  { id: 'today', label: 'Today', icon: Sun },
+  { id: 'explore', label: 'Explore', icon: Search },
+  { id: 'saved', label: 'Saved', icon: Bookmark },
   { id: 'settings', label: 'Settings', icon: Settings },
 ];
 
@@ -95,7 +89,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
             AI Intelligence Daily
           </div>
           <div className="mt-1 text-xs text-slate-400">
-            Research &amp; Media Tech
+            Media &amp; Entertainment Intelligence
           </div>
         </div>
         <button

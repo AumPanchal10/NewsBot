@@ -5,6 +5,8 @@ import path from 'node:path';
 import { getDefaultCategoryRules, getDefaultSettings } from './config.ts';
 import { getDefaultSources } from './sourceRegistry.ts';
 import type {
+  AiOperationType,
+  AiOperationUsageSummary,
   AiUsageSummary,
   AppSettings,
   ArticleRecord,
@@ -48,6 +50,17 @@ export interface DailyAiUsageUserRecord {
   estimatedCostUsd: number;
 }
 
+export interface DailyAiUsageOperationRecord {
+  requests: number;
+  failedRequests: number;
+  timedOutRequests: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  totalDurationMs: number;
+}
+
 export interface DailyAiUsageRecord {
   dateKey: string;
   requests: number;
@@ -56,6 +69,9 @@ export interface DailyAiUsageRecord {
   totalTokens: number;
   estimatedCostUsd: number;
   tokensEstimated: boolean;
+  failedRequests?: number;
+  timedOutRequests?: number;
+  byOperation?: Partial<Record<AiOperationType, DailyAiUsageOperationRecord>>;
   byUser: Record<string, DailyAiUsageUserRecord>;
   updatedAt: string;
 }
@@ -882,6 +898,27 @@ export function getWorkspaceAiUsageSummary(
     userRequestsToday >= limits.maxDailyUserRequests ||
     estimatedCostUsd >= limits.dailyBudgetUsd;
 
+  const byOperation: Partial<Record<AiOperationType, AiOperationUsageSummary>> = {};
+  if (record?.byOperation) {
+    for (const [op, bucket] of Object.entries(record.byOperation) as Array<
+      [AiOperationType, DailyAiUsageOperationRecord | undefined]
+    >) {
+      if (!bucket) continue;
+      const totalCalls = Math.max(0, bucket.requests);
+      byOperation[op] = {
+        requests: bucket.requests,
+        failedRequests: bucket.failedRequests || 0,
+        timedOutRequests: bucket.timedOutRequests || 0,
+        inputTokens: bucket.inputTokens || 0,
+        outputTokens: bucket.outputTokens || 0,
+        totalTokens: bucket.totalTokens || 0,
+        estimatedCostUsd: Number((bucket.estimatedCostUsd || 0).toFixed(6)),
+        avgDurationMs:
+          totalCalls > 0 ? Math.round((bucket.totalDurationMs || 0) / totalCalls) : 0,
+      };
+    }
+  }
+
   return {
     dateKey,
     requestsToday,
@@ -895,6 +932,9 @@ export function getWorkspaceAiUsageSummary(
     dailyBudgetUsd: limits.dailyBudgetUsd,
     tokensEstimated: Boolean(record?.tokensEstimated),
     budgetExceeded,
+    failedRequests: record?.failedRequests || 0,
+    timedOutRequests: record?.timedOutRequests || 0,
+    byOperation,
   };
 }
 
@@ -937,6 +977,8 @@ export async function recordWorkspaceAiUsage(
     totalTokens: number;
     estimatedCostUsd: number;
     estimated: boolean;
+    operation?: AiOperationType;
+    durationMs?: number;
   },
   nowMs = Date.now()
 ): Promise<AiUsageSummary | null> {
@@ -957,6 +999,9 @@ export async function recordWorkspaceAiUsage(
         totalTokens: 0,
         estimatedCostUsd: 0,
         tokensEstimated: false,
+        failedRequests: 0,
+        timedOutRequests: 0,
+        byOperation: {},
         byUser: {},
         updatedAt: nowIso,
       };
@@ -967,6 +1012,7 @@ export async function recordWorkspaceAiUsage(
     const outputTokens = Math.max(0, Math.round(usage.outputTokens));
     const totalTokens = Math.max(inputTokens + outputTokens, Math.round(usage.totalTokens));
     const cost = Math.max(0, Number(usage.estimatedCostUsd) || 0);
+    const durationMs = Math.max(0, Math.round(usage.durationMs || 0));
 
     record.requests += 1;
     record.inputTokens += inputTokens;
@@ -975,6 +1021,27 @@ export async function recordWorkspaceAiUsage(
     record.estimatedCostUsd = Number((record.estimatedCostUsd + cost).toFixed(6));
     record.tokensEstimated = record.tokensEstimated || usage.estimated;
     record.updatedAt = nowIso;
+
+    if (usage.operation) {
+      if (!record.byOperation) record.byOperation = {};
+      const opRec = record.byOperation[usage.operation] || {
+        requests: 0,
+        failedRequests: 0,
+        timedOutRequests: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        totalDurationMs: 0,
+      };
+      opRec.requests += 1;
+      opRec.inputTokens += inputTokens;
+      opRec.outputTokens += outputTokens;
+      opRec.totalTokens += totalTokens;
+      opRec.estimatedCostUsd = Number((opRec.estimatedCostUsd + cost).toFixed(6));
+      opRec.totalDurationMs += durationMs;
+      record.byOperation[usage.operation] = opRec;
+    }
 
     if (!record.byUser) record.byUser = {};
     const userRec = record.byUser[userId] || {
@@ -988,6 +1055,63 @@ export async function recordWorkspaceAiUsage(
     record.byUser[userId] = userRec;
 
     return getWorkspaceAiUsageSummary(ws, userId, nowMs);
+  });
+}
+
+export async function recordWorkspaceAiFailure(
+  workspaceId: string,
+  operation: AiOperationType,
+  timedOut: boolean,
+  nowMs = Date.now()
+): Promise<void> {
+  const dateKey = getUtcDateKey(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+
+  await mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) return;
+    if (!Array.isArray(ws.aiUsage)) ws.aiUsage = [];
+    let record = ws.aiUsage.find((u) => u.dateKey === dateKey);
+    if (!record) {
+      record = {
+        dateKey,
+        requests: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        tokensEstimated: false,
+        failedRequests: 0,
+        timedOutRequests: 0,
+        byOperation: {},
+        byUser: {},
+        updatedAt: nowIso,
+      };
+      ws.aiUsage.push(record);
+    }
+
+    record.failedRequests = (record.failedRequests || 0) + 1;
+    if (timedOut) {
+      record.timedOutRequests = (record.timedOutRequests || 0) + 1;
+    }
+    record.updatedAt = nowIso;
+
+    if (!record.byOperation) record.byOperation = {};
+    const opRec = record.byOperation[operation] || {
+      requests: 0,
+      failedRequests: 0,
+      timedOutRequests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      totalDurationMs: 0,
+    };
+    opRec.failedRequests += 1;
+    if (timedOut) {
+      opRec.timedOutRequests += 1;
+    }
+    record.byOperation[operation] = opRec;
   });
 }
 

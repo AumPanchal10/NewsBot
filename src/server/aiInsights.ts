@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { GoogleGenAI } from '@google/genai';
 import { computeIndustryRelevance } from '../shared/industryRelevance.ts';
 import type {
+  AiOperationType,
   ArticleAiAnalysis,
   ArticleRecord,
   AssessmentTimeHorizon,
@@ -87,20 +88,94 @@ export const TREND_DETECTION_SYSTEM_INSTRUCTION = [
   'Your output is strictly an AI-generated interpretation and grouping, not verified reporting. Return valid JSON matching the required schema only.',
 ].join('\n');
 
+export type AiErrorCode =
+  | 'NOT_CONFIGURED'
+  | 'QUOTA'
+  | 'UNAUTHORIZED'
+  | 'TIMEOUT'
+  | 'CANCELLED'
+  | 'VALIDATION'
+  | 'EMPTY_RESPONSE'
+  | 'MALFORMED_JSON'
+  | 'INVALID_INPUT'
+  | 'UPSTREAM';
+
 export interface AiTokenUsage {
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
   estimated: boolean;
+  durationMs?: number;
+  operation?: AiOperationType;
+  model?: string;
+}
+
+export interface AiTelemetryEvent {
+  event: 'ai_request';
+  timestamp: string;
+  operation: AiOperationType;
+  model: string;
+  status: 'ok' | 'error' | 'timeout' | 'cancelled';
+  errorCode?: AiErrorCode;
+  statusCode?: number;
+  durationMs: number;
+  inputTokens: number;
+  outputTokens: number;
+  totalTokens: number;
+  estimatedCostUsd: number;
+  tokensEstimated: boolean;
+}
+
+export interface AiInteractionResponse {
+  output_text?: string;
+  usage?: Record<string, unknown>;
+}
+
+export interface AiInteractionClient {
+  interactions: {
+    create: (
+      params: {
+        model: string;
+        system_instruction: string;
+        input: string;
+        store: boolean;
+        response_format: {
+          type: 'text';
+          mime_type: 'application/json';
+          schema: Record<string, unknown>;
+        };
+      },
+      options?: { signal?: AbortSignal; timeout?: number }
+    ) => Promise<AiInteractionResponse>;
+  };
+}
+
+export interface AiRequestOptions {
+  client?: AiInteractionClient;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+  onTelemetry?: (event: AiTelemetryEvent) => void;
+}
+
+export const DEFAULT_AI_REQUEST_TIMEOUT_MS = 45_000;
+
+export function getDefaultAiTimeoutMs(): number {
+  const raw = Number(process.env.AI_REQUEST_TIMEOUT_MS);
+  if (Number.isFinite(raw) && raw >= 100 && raw <= 180_000) {
+    return Math.floor(raw);
+  }
+  return DEFAULT_AI_REQUEST_TIMEOUT_MS;
 }
 
 export class AiInsightError extends Error {
   statusCode: number;
-  constructor(message: string, statusCode = 502) {
+  code: AiErrorCode;
+  constructor(message: string, statusCode = 502, code: AiErrorCode = 'UPSTREAM') {
     super(message);
     this.name = 'AiInsightError';
     this.statusCode = statusCode;
+    this.code = code;
   }
 }
 
@@ -108,12 +183,13 @@ export function isGeminiConfigured(): boolean {
   return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
 }
 
-function getGeminiClient(): GoogleGenAI {
+function getGeminiClient(): AiInteractionClient {
   const apiKey = process.env.GEMINI_API_KEY?.trim();
   if (!apiKey) {
     throw new AiInsightError(
       'GEMINI_API_KEY is not configured. Add it in Settings > Secrets to generate AI briefings.',
-      503
+      503,
+      'NOT_CONFIGURED'
     );
   }
   return new GoogleGenAI({
@@ -123,26 +199,146 @@ function getGeminiClient(): GoogleGenAI {
         'User-Agent': 'aistudio-build',
       },
     },
-  });
+  }) as unknown as AiInteractionClient;
 }
 
 function mapGeminiError(err: unknown): AiInsightError {
   if (err instanceof AiInsightError) return err;
+  const errName = err instanceof Error ? err.name : '';
   const rawMessage = err instanceof Error ? err.message : String(err || 'AI generation failed.');
   const lower = rawMessage.toLowerCase();
+  if (errName === 'AbortError' || lower.includes('aborted') || lower.includes('cancelled')) {
+    return new AiInsightError('AI request was cancelled before completing.', 499, 'CANCELLED');
+  }
+  if (lower.includes('timeout') || lower.includes('timed out')) {
+    return new AiInsightError(
+      'AI analysis timed out waiting for the model. Please try again.',
+      504,
+      'TIMEOUT'
+    );
+  }
   if (lower.includes('429') || lower.includes('quota') || lower.includes('rate limit')) {
     return new AiInsightError(
       'AI analysis quota was temporarily reached. Please try again shortly.',
-      429
+      429,
+      'QUOTA'
     );
   }
   if (lower.includes('401') || lower.includes('403') || lower.includes('api key')) {
     return new AiInsightError(
       'GEMINI_API_KEY appears invalid or unauthorized. Please check Settings > Secrets.',
-      503
+      503,
+      'UNAUTHORIZED'
     );
   }
-  return new AiInsightError(`AI analysis failed: ${rawMessage.slice(0, 220)}`, 502);
+  return new AiInsightError(`AI analysis failed: ${rawMessage.slice(0, 220)}`, 502, 'UPSTREAM');
+}
+
+function emitAiTelemetry(event: AiTelemetryEvent, hook?: (e: AiTelemetryEvent) => void): void {
+  if (hook) {
+    hook(event);
+    return;
+  }
+  if (process.env.NODE_ENV === 'test' || process.env.DISABLE_AI_TELEMETRY_LOGS === 'true') {
+    return;
+  }
+  const line = JSON.stringify(event);
+  if (event.status === 'ok') {
+    console.info(line);
+  } else {
+    console.warn(line);
+  }
+}
+
+async function invokeGeminiWithTimeout(
+  client: AiInteractionClient,
+  params: {
+    model: string;
+    system_instruction: string;
+    input: string;
+    store: boolean;
+    response_format: {
+      type: 'text';
+      mime_type: 'application/json';
+      schema: Record<string, unknown>;
+    };
+  },
+  options?: AiRequestOptions
+): Promise<AiInteractionResponse> {
+  const timeoutMs =
+    typeof options?.timeoutMs === 'number' && Number.isFinite(options.timeoutMs) && options.timeoutMs > 0
+      ? Math.floor(options.timeoutMs)
+      : getDefaultAiTimeoutMs();
+  const externalSignal = options?.signal;
+
+  if (externalSignal?.aborted) {
+    throw new AiInsightError('AI request was cancelled before starting.', 499, 'CANCELLED');
+  }
+
+  const controller = new AbortController();
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+
+  if (externalSignal) {
+    externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+
+  let rejectControl!: (reason?: unknown) => void;
+  const controlPromise = new Promise<never>((_, reject) => {
+    rejectControl = reject;
+  });
+
+  const abortListener = () => {
+    if (timedOut) {
+      rejectControl(
+        new AiInsightError(
+          `AI analysis timed out after ${Math.round(timeoutMs / 1000 * 10) / 10}s. Please try again.`,
+          504,
+          'TIMEOUT'
+        )
+      );
+    } else {
+      rejectControl(
+        new AiInsightError('AI request was cancelled before completing.', 499, 'CANCELLED')
+      );
+    }
+  };
+  controller.signal.addEventListener('abort', abortListener, { once: true });
+
+  timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const sdkPromise = client.interactions.create(params, {
+      signal: controller.signal,
+      timeout: timeoutMs,
+    });
+    return await Promise.race([sdkPromise, controlPromise]);
+  } catch (err) {
+    if (timedOut) {
+      throw new AiInsightError(
+        `AI analysis timed out after ${Math.round(timeoutMs / 1000 * 10) / 10}s. Please try again.`,
+        504,
+        'TIMEOUT'
+      );
+    }
+    if (externalSignal?.aborted) {
+      throw new AiInsightError('AI request was cancelled before completing.', 499, 'CANCELLED');
+    }
+    throw err;
+  } finally {
+    if (timer) clearTimeout(timer);
+    controller.signal.removeEventListener('abort', abortListener);
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  }
 }
 
 /**
@@ -183,11 +379,19 @@ function requireNonEmptyString(
 ): string {
   const val = obj[field];
   if (typeof val !== 'string') {
-    throw new AiInsightError(`AI response failed validation: "${field}" must be a string.`, 502);
+    throw new AiInsightError(
+      `AI response failed validation: "${field}" must be a string.`,
+      502,
+      'VALIDATION'
+    );
   }
   const clean = sanitizeOutputText(val, maxLen);
   if (!clean) {
-    throw new AiInsightError(`AI response failed validation: "${field}" was empty.`, 502);
+    throw new AiInsightError(
+      `AI response failed validation: "${field}" was empty.`,
+      502,
+      'VALIDATION'
+    );
   }
   return clean;
 }
@@ -204,7 +408,8 @@ function requireEnum<T extends string>(
   if (fallback !== undefined) return fallback;
   throw new AiInsightError(
     `AI response failed validation: "${field}" must be one of ${allowed.join(', ')}.`,
-    502
+    502,
+    'VALIDATION'
   );
 }
 
@@ -217,7 +422,11 @@ function requireStringArray(
 ): string[] {
   const val = obj[field];
   if (!Array.isArray(val)) {
-    throw new AiInsightError(`AI response failed validation: "${field}" must be an array.`, 502);
+    throw new AiInsightError(
+      `AI response failed validation: "${field}" must be an array.`,
+      502,
+      'VALIDATION'
+    );
   }
   const cleaned = val
     .filter((item): item is string => typeof item === 'string')
@@ -228,7 +437,8 @@ function requireStringArray(
   if (cleaned.length < minItems) {
     throw new AiInsightError(
       `AI response failed validation: "${field}" did not include enough valid entries.`,
-      502
+      502,
+      'VALIDATION'
     );
   }
   return cleaned;
@@ -237,16 +447,16 @@ function requireStringArray(
 function parseJsonObject(rawText: string | undefined): Record<string, unknown> {
   const cleaned = String(rawText || '').trim();
   if (!cleaned) {
-    throw new AiInsightError('AI model returned an empty response.', 502);
+    throw new AiInsightError('AI model returned an empty response.', 502, 'EMPTY_RESPONSE');
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(cleaned);
   } catch {
-    throw new AiInsightError('AI model returned malformed JSON. Please retry.', 502);
+    throw new AiInsightError('AI model returned malformed JSON. Please retry.', 502, 'MALFORMED_JSON');
   }
   if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new AiInsightError('AI model returned an unexpected JSON shape.', 502);
+    throw new AiInsightError('AI model returned an unexpected JSON shape.', 502, 'VALIDATION');
   }
   return parsed as Record<string, unknown>;
 }
@@ -414,13 +624,17 @@ export function validateArticleAnalysisPayload(
   source?: { publisher: string; articleUrl: string }
 ): ArticleAiAnalysis {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new AiInsightError('AI response failed validation: expected JSON object.', 502);
+    throw new AiInsightError('AI response failed validation: expected JSON object.', 502, 'VALIDATION');
   }
   const obj = raw as Record<string, unknown>;
 
   const rawAreas = Array.isArray(obj.affectedAreas) ? obj.affectedAreas : null;
   if (!rawAreas) {
-    throw new AiInsightError('AI response failed validation: "affectedAreas" must be an array.', 502);
+    throw new AiInsightError(
+      'AI response failed validation: "affectedAreas" must be an array.',
+      502,
+      'VALIDATION'
+    );
   }
   const filteredAreas = rawAreas
     .filter((a): a is string => typeof a === 'string')
@@ -488,9 +702,12 @@ export function validateArticleAnalysisPayload(
 }
 
 export async function analyzeArticleWithGemini(
-  article: ArticleRecord
+  article: ArticleRecord,
+  options?: AiRequestOptions
 ): Promise<{ analysis: ArticleAiAnalysis; usage: AiTokenUsage }> {
-  const client = getGeminiClient();
+  const startedAt = Date.now();
+  const operation: AiOperationType = 'article_analysis';
+  const client = options?.client ?? getGeminiClient();
   const baseline = computeIndustryRelevance(article);
   const inputPrompt = buildArticleAnalysisPrompt(
     article,
@@ -500,17 +717,21 @@ export async function analyzeArticleWithGemini(
   );
 
   try {
-    const interaction = await client.interactions.create({
-      model: INSIGHTS_MODEL,
-      system_instruction: ARTICLE_SYSTEM_INSTRUCTION,
-      input: inputPrompt,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: ARTICLE_ANALYSIS_SCHEMA,
+    const interaction = await invokeGeminiWithTimeout(
+      client,
+      {
+        model: INSIGHTS_MODEL,
+        system_instruction: ARTICLE_SYSTEM_INSTRUCTION,
+        input: inputPrompt,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: ARTICLE_ANALYSIS_SCHEMA,
+        },
       },
-    });
+      options
+    );
 
     const outputText = interaction.output_text || '';
     const parsed = parseJsonObject(outputText);
@@ -518,10 +739,57 @@ export async function analyzeArticleWithGemini(
       publisher: article.publisher,
       articleUrl: article.articleUrl,
     });
-    const usage = extractUsage(interaction, ARTICLE_SYSTEM_INSTRUCTION, inputPrompt, outputText);
+    const baseUsage = extractUsage(interaction, ARTICLE_SYSTEM_INSTRUCTION, inputPrompt, outputText);
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const usage: AiTokenUsage = {
+      ...baseUsage,
+      durationMs,
+      operation,
+      model: INSIGHTS_MODEL,
+    };
+    emitAiTelemetry(
+      {
+        event: 'ai_request',
+        timestamp: new Date().toISOString(),
+        operation,
+        model: INSIGHTS_MODEL,
+        status: 'ok',
+        durationMs,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens,
+        estimatedCostUsd: usage.estimatedCostUsd,
+        tokensEstimated: usage.estimated,
+      },
+      options?.onTelemetry
+    );
     return { analysis, usage };
   } catch (err) {
-    throw mapGeminiError(err);
+    const mapped = mapGeminiError(err);
+    emitAiTelemetry(
+      {
+        event: 'ai_request',
+        timestamp: new Date().toISOString(),
+        operation,
+        model: INSIGHTS_MODEL,
+        status:
+          mapped.code === 'TIMEOUT'
+            ? 'timeout'
+            : mapped.code === 'CANCELLED'
+              ? 'cancelled'
+              : 'error',
+        errorCode: mapped.code,
+        statusCode: mapped.statusCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        tokensEstimated: false,
+      },
+      options?.onTelemetry
+    );
+    throw mapped;
   }
 }
 
@@ -610,7 +878,7 @@ export function validateWeeklyBriefingPayload(
   articleCountAnalyzed: number
 ): WeeklyExecutiveBriefing {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new AiInsightError('AI briefing failed validation: expected JSON object.', 502);
+    throw new AiInsightError('AI briefing failed validation: expected JSON object.', 502, 'VALIDATION');
   }
   const obj = raw as Record<string, unknown>;
   const rawDevelopments = Array.isArray(obj.fiveImportantDevelopments)
@@ -620,7 +888,8 @@ export function validateWeeklyBriefingPayload(
   if (!rawDevelopments) {
     throw new AiInsightError(
       'AI briefing failed validation: "fiveImportantDevelopments" must be an array.',
-      502
+      502,
+      'VALIDATION'
     );
   }
 
@@ -663,7 +932,8 @@ export function validateWeeklyBriefingPayload(
   if (traceableDevelopments.length === 0) {
     throw new AiInsightError(
       'Weekly briefing could not verify source article references. Please try generating again.',
-      502
+      502,
+      'VALIDATION'
     );
   }
 
@@ -684,16 +954,20 @@ export function validateWeeklyBriefingPayload(
 
 export async function generateWeeklyBriefingWithGemini(
   articles: ArticleRecord[],
-  periodLabel: string
+  periodLabel: string,
+  options?: AiRequestOptions
 ): Promise<{ briefing: WeeklyExecutiveBriefing; usage: AiTokenUsage }> {
   if (articles.length === 0) {
     throw new AiInsightError(
       'Not enough recent articles are archived yet. Run a collection first, then generate the weekly briefing.',
-      400
+      400,
+      'INVALID_INPUT'
     );
   }
 
-  const client = getGeminiClient();
+  const startedAt = Date.now();
+  const operation: AiOperationType = 'weekly_briefing';
+  const client = options?.client ?? getGeminiClient();
   const topArticles = [...articles]
     .filter((a) => Boolean(sanitizeArticleLink(a.articleUrl)))
     .sort(
@@ -706,7 +980,8 @@ export async function generateWeeklyBriefingWithGemini(
   if (topArticles.length === 0) {
     throw new AiInsightError(
       'No archived articles have valid source URLs to cite in the weekly briefing.',
-      400
+      400,
+      'INVALID_INPUT'
     );
   }
 
@@ -714,17 +989,21 @@ export async function generateWeeklyBriefingWithGemini(
   const inputPrompt = buildWeeklyBriefingPrompt(topArticles, periodLabel);
 
   try {
-    const interaction = await client.interactions.create({
-      model: INSIGHTS_MODEL,
-      system_instruction: WEEKLY_BRIEFING_SYSTEM_INSTRUCTION,
-      input: inputPrompt,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: WEEKLY_BRIEFING_SCHEMA,
+    const interaction = await invokeGeminiWithTimeout(
+      client,
+      {
+        model: INSIGHTS_MODEL,
+        system_instruction: WEEKLY_BRIEFING_SYSTEM_INSTRUCTION,
+        input: inputPrompt,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: WEEKLY_BRIEFING_SCHEMA,
+        },
       },
-    });
+      options
+    );
 
     const outputText = interaction.output_text || '';
     const parsed = parseJsonObject(outputText);
@@ -734,15 +1013,62 @@ export async function generateWeeklyBriefingWithGemini(
       periodLabel,
       topArticles.length
     );
-    const usage = extractUsage(
+    const baseUsage = extractUsage(
       interaction,
       WEEKLY_BRIEFING_SYSTEM_INSTRUCTION,
       inputPrompt,
       outputText
     );
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const usage: AiTokenUsage = {
+      ...baseUsage,
+      durationMs,
+      operation,
+      model: INSIGHTS_MODEL,
+    };
+    emitAiTelemetry(
+      {
+        event: 'ai_request',
+        timestamp: new Date().toISOString(),
+        operation,
+        model: INSIGHTS_MODEL,
+        status: 'ok',
+        durationMs,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens,
+        estimatedCostUsd: usage.estimatedCostUsd,
+        tokensEstimated: usage.estimated,
+      },
+      options?.onTelemetry
+    );
     return { briefing, usage };
   } catch (err) {
-    throw mapGeminiError(err);
+    const mapped = mapGeminiError(err);
+    emitAiTelemetry(
+      {
+        event: 'ai_request',
+        timestamp: new Date().toISOString(),
+        operation,
+        model: INSIGHTS_MODEL,
+        status:
+          mapped.code === 'TIMEOUT'
+            ? 'timeout'
+            : mapped.code === 'CANCELLED'
+              ? 'cancelled'
+              : 'error',
+        errorCode: mapped.code,
+        statusCode: mapped.statusCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        tokensEstimated: false,
+      },
+      options?.onTelemetry
+    );
+    throw mapped;
   }
 }
 
@@ -809,12 +1135,12 @@ export function validateTrendReportPayload(
   articleCountAnalyzed: number
 ): EmergingTrendReport {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
-    throw new AiInsightError('Trend report failed validation: expected JSON object.', 502);
+    throw new AiInsightError('Trend report failed validation: expected JSON object.', 502, 'VALIDATION');
   }
   const obj = raw as Record<string, unknown>;
   const rawTrends = Array.isArray(obj.trends) ? obj.trends : null;
   if (!rawTrends) {
-    throw new AiInsightError('Trend report failed validation: "trends" must be an array.', 502);
+    throw new AiInsightError('Trend report failed validation: "trends" must be an array.', 502, 'VALIDATION');
   }
 
   const trends: EmergingTrendItem[] = [];
@@ -877,7 +1203,8 @@ export function validateTrendReportPayload(
   if (trends.length === 0) {
     throw new AiInsightError(
       'Trend detection could not verify supporting article references. Please try again.',
-      502
+      502,
+      'VALIDATION'
     );
   }
 
@@ -896,16 +1223,20 @@ export function validateTrendReportPayload(
 
 export async function detectTrendsWithGemini(
   articles: ArticleRecord[],
-  periodLabel: string
+  periodLabel: string,
+  options?: AiRequestOptions
 ): Promise<{ report: EmergingTrendReport; usage: AiTokenUsage }> {
   if (articles.length < 3) {
     throw new AiInsightError(
       'At least 3 recent archived articles are needed to detect emerging trends.',
-      400
+      400,
+      'INVALID_INPUT'
     );
   }
 
-  const client = getGeminiClient();
+  const startedAt = Date.now();
+  const operation: AiOperationType = 'trend_detection';
+  const client = options?.client ?? getGeminiClient();
   // Select up to 24 high-signal recent articles with valid URLs across diverse publishers
   const pool = [...articles]
     .filter((a) => Boolean(sanitizeArticleLink(a.articleUrl)))
@@ -919,7 +1250,8 @@ export async function detectTrendsWithGemini(
   if (pool.length < 3) {
     throw new AiInsightError(
       'Not enough archived articles have valid source URLs for trend detection.',
-      400
+      400,
+      'INVALID_INPUT'
     );
   }
 
@@ -927,29 +1259,80 @@ export async function detectTrendsWithGemini(
   const inputPrompt = buildTrendDetectionPrompt(pool, periodLabel);
 
   try {
-    const interaction = await client.interactions.create({
-      model: INSIGHTS_MODEL,
-      system_instruction: TREND_DETECTION_SYSTEM_INSTRUCTION,
-      input: inputPrompt,
-      store: false,
-      response_format: {
-        type: 'text',
-        mime_type: 'application/json',
-        schema: TREND_DETECTION_SCHEMA,
+    const interaction = await invokeGeminiWithTimeout(
+      client,
+      {
+        model: INSIGHTS_MODEL,
+        system_instruction: TREND_DETECTION_SYSTEM_INSTRUCTION,
+        input: inputPrompt,
+        store: false,
+        response_format: {
+          type: 'text',
+          mime_type: 'application/json',
+          schema: TREND_DETECTION_SCHEMA,
+        },
       },
-    });
+      options
+    );
 
     const outputText = interaction.output_text || '';
     const parsed = parseJsonObject(outputText);
     const report = validateTrendReportPayload(parsed, articleById, periodLabel, pool.length);
-    const usage = extractUsage(
+    const baseUsage = extractUsage(
       interaction,
       TREND_DETECTION_SYSTEM_INSTRUCTION,
       inputPrompt,
       outputText
     );
+    const durationMs = Math.max(0, Date.now() - startedAt);
+    const usage: AiTokenUsage = {
+      ...baseUsage,
+      durationMs,
+      operation,
+      model: INSIGHTS_MODEL,
+    };
+    emitAiTelemetry(
+      {
+        event: 'ai_request',
+        timestamp: new Date().toISOString(),
+        operation,
+        model: INSIGHTS_MODEL,
+        status: 'ok',
+        durationMs,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        totalTokens: usage.totalTokens,
+        estimatedCostUsd: usage.estimatedCostUsd,
+        tokensEstimated: usage.estimated,
+      },
+      options?.onTelemetry
+    );
     return { report, usage };
   } catch (err) {
-    throw mapGeminiError(err);
+    const mapped = mapGeminiError(err);
+    emitAiTelemetry(
+      {
+        event: 'ai_request',
+        timestamp: new Date().toISOString(),
+        operation,
+        model: INSIGHTS_MODEL,
+        status:
+          mapped.code === 'TIMEOUT'
+            ? 'timeout'
+            : mapped.code === 'CANCELLED'
+              ? 'cancelled'
+              : 'error',
+        errorCode: mapped.code,
+        statusCode: mapped.statusCode,
+        durationMs: Math.max(0, Date.now() - startedAt),
+        inputTokens: 0,
+        outputTokens: 0,
+        totalTokens: 0,
+        estimatedCostUsd: 0,
+        tokensEstimated: false,
+      },
+      options?.onTelemetry
+    );
+    throw mapped;
   }
 }

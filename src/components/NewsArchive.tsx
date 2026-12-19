@@ -16,7 +16,10 @@ interface NewsArchiveProps {
   archive: ArticleRecord[];
   weeklyInsights: WeeklyInsightRecord[];
   canRunAi?: boolean;
+  geminiConfigured?: boolean;
   aiUsage?: AiUsageSummary;
+  mode?: 'full' | 'archive' | 'insights';
+  discussionQuestions?: string[];
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -34,7 +37,10 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
   archive,
   weeklyInsights,
   canRunAi = true,
+  geminiConfigured = true,
   aiUsage,
+  mode = 'full',
+  discussionQuestions = [],
   onRefresh,
   onNotify,
 }) => {
@@ -48,16 +54,21 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
   const [page, setPage] = useState(1);
   const pageSize = 20;
 
-  const [tab, setTab] = useState<'archive' | 'insights'>('archive');
+  const [tab, setTab] = useState<'archive' | 'insights'>(
+    mode === 'insights' ? 'insights' : 'archive'
+  );
   const [recatId, setRecatId] = useState<string | null>(null);
   const [expandedAiId, setExpandedAiId] = useState<string | null>(null);
   const [confirmAiId, setConfirmAiId] = useState<string | null>(null);
   const [confirmForceRefresh, setConfirmForceRefresh] = useState(false);
   const [aiCache, setAiCache] = useState<Record<string, ArticleAiAnalysis>>({});
+  const [aiStatusMap, setAiStatusMap] = useState<Record<string, 'cached' | 'new' | 'unavailable'>>({});
   const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
   const [aiErrors, setAiErrors] = useState<Record<string, string>>({});
   const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
 
+  const activeTab: 'archive' | 'insights' =
+    mode === 'archive' ? 'archive' : mode === 'insights' ? 'insights' : tab;
   const effectiveUsage = localAiUsage || aiUsage;
 
   const uniquePublishers = useMemo(() => {
@@ -148,6 +159,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     try {
       const res = await api.analyzeArticle(id, force);
       setAiCache((prev) => ({ ...prev, [id]: res.aiAnalysis }));
+      setAiStatusMap((prev) => ({ ...prev, [id]: res.cached ? 'cached' : 'new' }));
       if (res.aiUsage) {
         setLocalAiUsage(res.aiUsage);
       }
@@ -157,6 +169,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Unable to generate article analysis.';
       setAiErrors((prev) => ({ ...prev, [id]: message }));
+      setAiStatusMap((prev) => ({ ...prev, [id]: 'unavailable' }));
       onNotify(message, 'error');
     } finally {
       setAiLoadingId(null);
@@ -193,11 +206,19 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-bold text-[#182235]">News Archive &amp; Weekly Insights</h1>
+          <h1 className="font-display text-2xl font-bold text-[#182235]">
+            {mode === 'insights'
+              ? 'Saved Articles & Insights'
+              : mode === 'archive'
+                ? 'Explore Articles'
+                : 'News Archive & Weekly Insights'}
+          </h1>
           <p className="mt-1 text-sm text-[#64748B]">
-            Filter collected intelligence, recategorize articles manually, and bookmark topics for 3x weekly brainstorming.
+            {mode === 'insights'
+              ? 'Review saved articles, weekly insights, and discussion topics for your team sessions.'
+              : 'Search historical news, filter by relevance, and open cached or on-demand AI analysis.'}
           </p>
-          {effectiveUsage && (
+          {mode !== 'insights' && effectiveUsage && (
             <p className="mt-1 text-[11px] font-mono-tabular text-[#64748B]">
               AI usage today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} workspace runs
               {' · '}
@@ -208,29 +229,31 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
           )}
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-          <button
-            type="button"
-            onClick={() => setTab('archive')}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-semibold ${
-              tab === 'archive' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
-            }`}
-          >
-            Archive ({archive.length})
-          </button>
-          <button
-            type="button"
-            onClick={() => setTab('insights')}
-            className={`rounded-md px-3.5 py-1.5 text-xs font-semibold ${
-              tab === 'insights' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
-            }`}
-          >
-            Weekly Insights ({weeklyInsights.length})
-          </button>
-        </div>
+        {mode === 'full' && (
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+            <button
+              type="button"
+              onClick={() => setTab('archive')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-semibold ${
+                activeTab === 'archive' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
+              }`}
+            >
+              Archive ({archive.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('insights')}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-semibold ${
+                activeTab === 'insights' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
+              }`}
+            >
+              Weekly Insights ({weeklyInsights.length})
+            </button>
+          </div>
+        )}
       </div>
 
-      {tab === 'archive' ? (
+      {activeTab === 'archive' ? (
         <>
           {/* Filter Controls */}
           <div className="rounded-xl border border-[#E5EAF2] bg-white p-4 space-y-3">
@@ -406,24 +429,79 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                       </div>
 
                       <div className="flex shrink-0 flex-wrap items-center gap-2">
-                        {(analysis || canRunAi) && (
-                          <button
-                            type="button"
-                            onClick={() => handleToggleWhyItMatters(article)}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
-                              isAiOpen || analysis
-                                ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
-                                : 'border-[#E5EAF2] bg-white text-[#334155] hover:bg-slate-50'
-                            }`}
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            {isAiOpen
-                              ? 'Hide Insight'
-                              : analysis
-                                ? 'View Insight'
-                                : 'Why It Matters'}
-                          </button>
-                        )}
+                        {(() => {
+                          const statusState: 'cached' | 'new' | 'unavailable' | 'ready' = analysis
+                            ? aiStatusMap[article.articleId] === 'new'
+                              ? 'new'
+                              : 'cached'
+                            : !geminiConfigured ||
+                                Boolean(effectiveUsage?.budgetExceeded) ||
+                                aiStatusMap[article.articleId] === 'unavailable'
+                              ? 'unavailable'
+                              : 'ready';
+
+                          if (!analysis && !canRunAi) {
+                            return null;
+                          }
+
+                          if (statusState === 'unavailable') {
+                            return (
+                              <button
+                                type="button"
+                                disabled={!aiError}
+                                onClick={() => aiError && setExpandedAiId(isAiOpen ? null : article.articleId)}
+                                title={
+                                  !geminiConfigured
+                                    ? 'AI analysis unavailable: API key is not configured.'
+                                    : effectiveUsage?.budgetExceeded
+                                      ? 'AI analysis unavailable: daily usage limit reached.'
+                                      : aiError || 'AI analysis is currently unavailable.'
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-[#E5EAF2] bg-slate-50 px-2.5 py-1.5 text-xs font-medium text-[#94A3B8] whitespace-nowrap cursor-not-allowed"
+                              >
+                                <Sparkles className="h-3.5 w-3.5" />
+                                AI Unavailable
+                              </button>
+                            );
+                          }
+
+                          const buttonLabel = isAiOpen
+                            ? statusState === 'new'
+                              ? 'Hide · New'
+                              : statusState === 'cached'
+                                ? 'Hide · Cached'
+                                : 'Hide Insight'
+                            : statusState === 'new'
+                              ? 'View · New'
+                              : statusState === 'cached'
+                                ? 'View · Cached'
+                                : 'Analyze with AI';
+
+                          const buttonTitle =
+                            statusState === 'new'
+                              ? 'Freshly generated during this session (no extra API call to reopen).'
+                              : statusState === 'cached'
+                                ? 'Loaded from saved cache (no API call required).'
+                                : 'Opens confirmation before running AI analysis (1 daily run).';
+
+                          return (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleWhyItMatters(article)}
+                              title={buttonTitle}
+                              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                                statusState === 'new'
+                                  ? 'border-[#21A67A]/50 bg-[#ECFDF5] text-[#047857]'
+                                  : isAiOpen || statusState === 'cached'
+                                    ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
+                                    : 'border-[#E5EAF2] bg-white text-[#334155] hover:bg-slate-50'
+                              }`}
+                            >
+                              <Sparkles className="h-3.5 w-3.5" />
+                              {buttonLabel}
+                            </button>
+                          );
+                        })()}
                         <button
                           type="button"
                           onClick={() => handleBookmarkInsight(article)}
@@ -564,7 +642,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                               <div className="rounded-md border border-[#E5EAF2] bg-white p-3 space-y-1.5">
                                 <div className="flex flex-wrap items-center justify-between gap-2">
                                   <div className="font-semibold text-[#182235]">
-                                    Stage 2 — AI Industry Relevance Assessment
+                                    Business Relevance Assessment
                                   </div>
                                   <div className="flex flex-wrap items-center gap-2 text-[11px]">
                                     <span
@@ -778,44 +856,62 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
           )}
         </>
       ) : (
-        <div className="rounded-xl border border-[#E5EAF2] bg-white">
-          {weeklyInsights.length === 0 ? (
-            <div className="p-10 text-center text-sm text-[#64748B]">
-              No weekly brainstorming topics bookmarked yet. Click <strong>Save Insight</strong> on any article in the News Archive.
-            </div>
-          ) : (
-            <div className="divide-y divide-[#E5EAF2]">
-              {weeklyInsights.map((w) => (
-                <div key={w.insightId} className="flex items-start justify-between gap-4 p-5">
-                  <div>
-                    <a
-                      href={w.articleUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-sm font-semibold text-[#182235] hover:text-[#6558F5]"
-                    >
-                      {w.headline}
-                    </a>
-                    <div className="mt-1 text-xs text-[#64748B]">
-                      {w.publisher} · {w.primaryCategory} · Media {w.mediaRelevanceScore}/100 · Saved{' '}
-                      <span className="font-mono-tabular">
-                        {new Date(w.addedAt).toLocaleDateString()}
-                      </span>
+        <div className="space-y-6">
+          <div className="rounded-xl border border-[#E5EAF2] bg-white">
+            {weeklyInsights.length === 0 ? (
+              <div className="p-10 text-center text-sm text-[#64748B]">
+                No saved articles or weekly insights yet. Click <strong>Save Insight</strong> on any article in <strong>Explore</strong>.
+              </div>
+            ) : (
+              <div className="divide-y divide-[#E5EAF2]">
+                {weeklyInsights.map((w) => (
+                  <div key={w.insightId} className="flex items-start justify-between gap-4 p-5">
+                    <div>
+                      <a
+                        href={w.articleUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="text-sm font-semibold text-[#182235] hover:text-[#6558F5]"
+                      >
+                        {w.headline}
+                      </a>
+                      <div className="mt-1 text-xs text-[#64748B]">
+                        {w.publisher} · {w.primaryCategory} · Media {w.mediaRelevanceScore}/100 · Saved{' '}
+                        <span className="font-mono-tabular">
+                          {new Date(w.addedAt).toLocaleDateString()}
+                        </span>
+                      </div>
+                      {w.sessionNote && (
+                        <div className="mt-2 text-xs text-[#334155]">{w.sessionNote}</div>
+                      )}
                     </div>
-                    {w.sessionNote && (
-                      <div className="mt-2 text-xs text-[#334155]">{w.sessionNote}</div>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteInsight(w.insightId)}
+                      aria-label="Remove weekly insight"
+                      className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-[#DC5555]"
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteInsight(w.insightId)}
-                    aria-label="Remove weekly insight"
-                    className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-[#DC5555]"
-                  >
-                    <Trash2 className="h-4 w-4" />
-                  </button>
-                </div>
-              ))}
+                ))}
+              </div>
+            )}
+          </div>
+
+          {discussionQuestions.length > 0 && (
+            <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
+              <h2 className="font-display text-base font-semibold text-[#182235]">
+                Discussion Topics from Latest Briefing
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                AI-suggested prompts to guide weekly team reviews.
+              </p>
+              <ul className="mt-3 list-disc space-y-2 pl-5 text-sm text-[#334155]">
+                {discussionQuestions.map((q, idx) => (
+                  <li key={idx}>{q}</li>
+                ))}
+              </ul>
             </div>
           )}
         </div>

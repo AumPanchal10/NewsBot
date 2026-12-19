@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { ExternalLink, Layers, Loader2, Sparkles } from 'lucide-react';
+import { ChevronDown, ChevronUp, ExternalLink, Layers, Loader2, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
 import { computeIndustryRelevance, detectRuleBasedTrends } from '../shared/industryRelevance';
 import type {
@@ -58,6 +58,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   );
 
   const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
+  const [showDetails, setShowDetails] = useState(false);
 
   const activeBriefing = latestLocalBriefing || weeklyBriefings[0] || null;
   const activeTrendReport = latestLocalTrendReport || trendReports[0] || null;
@@ -166,150 +167,51 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="font-display text-2xl font-bold tracking-tight text-[#182235] sm:text-[28px]">
-          AI Intelligence Overview
-        </h1>
-        <p className="mt-1 text-sm text-[#64748B]">
-          Real-time metrics across collected RSS, Atom, arXiv, LinkedIn, Confluence, and studio feeds.
-        </p>
+      <div className="flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-[#182235] sm:text-[28px]">
+            Today&apos;s Intelligence
+          </h1>
+          <p className="mt-1 text-sm text-[#64748B]">
+            What happened, why it matters, and what your Media &amp; Entertainment team should discuss.
+          </p>
+        </div>
+        {effectiveUsage && (
+          <div className="text-[11px] font-mono-tabular text-[#64748B]">
+            AI today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} · Est. $
+            {effectiveUsage.estimatedCostUsd.toFixed(4)} / ${effectiveUsage.dailyBudgetUsd.toFixed(2)}
+          </div>
+        )}
       </div>
 
-      {/* Primary KPI Grid */}
-      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 xl:grid-cols-5">
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-          <div className="text-xs font-medium text-[#64748B]">Collected (Last 24h)</div>
-          <div className="font-mono-tabular mt-2 text-[28px] font-bold leading-none text-[#182235]">
+      {/* Compact Executive KPI Strip */}
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
+          <div className="text-[11px] font-medium text-[#64748B]">New (Last 24h)</div>
+          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#182235]">
             {stats.collectedToday}
           </div>
-          <div className="mt-2 text-xs text-[#64748B]">
-            Total archived: <span className="font-mono-tabular">{stats.totalArchived}</span>
-          </div>
         </div>
 
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-          <div className="text-xs font-medium text-[#64748B]">Media &amp; Major Studios</div>
-          <div className="font-mono-tabular mt-2 text-[28px] font-bold leading-none text-[#E11D48]">
+        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
+          <div className="text-[11px] font-medium text-[#64748B]">Media &amp; Studios</div>
+          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#E11D48]">
             {stats.mediaEntertainment + stats.majorStudios}
           </div>
-          <div className="mt-2 text-xs text-[#64748B]">
-            Media AI <span className="font-mono-tabular">{stats.mediaEntertainment}</span> · Studios{' '}
-            <span className="font-mono-tabular">{stats.majorStudios}</span>
+        </div>
+
+        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
+          <div className="text-[11px] font-medium text-[#64748B]">Saved Insights</div>
+          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#182235]">
+            {weeklyInsights.length}
           </div>
         </div>
 
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-          <div className="text-xs font-medium text-[#64748B]">Research &amp; Academia</div>
-          <div className="font-mono-tabular mt-2 text-[28px] font-bold leading-none text-[#182235]">
-            {stats.researchAcademia}
+        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
+          <div className="text-[11px] font-medium text-[#64748B]">Healthy Sources</div>
+          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#182235]">
+            {stats.healthySourcesCount}/{stats.activeSourcesCount}
           </div>
-          <div className="mt-2 text-xs text-[#64748B]">arXiv &amp; university labs</div>
-        </div>
-
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-          <div className="text-xs font-medium text-[#64748B]">Global AI &amp; Products</div>
-          <div className="font-mono-tabular mt-2 text-[28px] font-bold leading-none text-[#182235]">
-            {stats.globalNews + stats.productsTools}
-          </div>
-          <div className="mt-2 text-xs text-[#64748B]">
-            News <span className="font-mono-tabular">{stats.globalNews}</span> · Tools{' '}
-            <span className="font-mono-tabular">{stats.productsTools}</span>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-          <div className="text-xs font-medium text-[#64748B]">Active Sources &amp; Health</div>
-          <div className="font-mono-tabular mt-2 text-[28px] font-bold leading-none text-[#182235]">
-            {stats.activeSourcesCount}
-          </div>
-          <div className="mt-2 text-xs text-[#64748B]">
-            <span className="font-medium text-[#21A67A]">{stats.healthySourcesCount} Valid</span>
-            {' · '}
-            <span className={stats.failedSourcesCount > 0 ? 'font-medium text-[#DC5555]' : ''}>
-              {stats.failedSourcesCount} Failed
-            </span>
-          </div>
-        </div>
-      </div>
-
-      {/* Automation Status + Media Distribution */}
-      <div className="grid gap-4 lg:grid-cols-3">
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 lg:col-span-2">
-          <h2 className="font-display text-base font-semibold text-[#182235]">
-            Daily Schedule &amp; Collection Status
-          </h2>
-
-          <div className="mt-4 grid gap-4 border-t border-[#E5EAF2] pt-4 text-xs sm:grid-cols-3">
-            <div>
-              <div className="text-[#64748B]">Last Collection Run</div>
-              <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
-                {latestLog
-                  ? `${latestLog.executionStatus} · ${latestLog.articlesAccepted} accepted`
-                  : 'Not run yet'}
-              </div>
-              {latestLog && (
-                <div className="font-mono-tabular mt-0.5 text-[#64748B]">
-                  {new Date(latestLog.executionEnd).toLocaleString()}
-                </div>
-              )}
-            </div>
-
-            <div>
-              <div className="text-[#64748B]">Next Scheduled Update</div>
-              <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
-                {settings.automationActive
-                  ? settings.nextScheduledRun || `${settings.timezone} · ${String(settings.deliveryHour).padStart(2, '0')}:00`
-                  : 'Automation Paused'}
-              </div>
-            </div>
-
-            <div>
-              <div className="text-[#64748B]">Weekly Insights Bookmarked</div>
-              <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
-                {weeklyInsights.length} topics saved
-              </div>
-              <div className="mt-0.5 text-[#64748B]">
-                Recipient: {settings.recipientEmail || 'Unset'}
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-          <h2 className="font-display text-base font-semibold text-[#182235]">
-            Media Relevance Distribution
-          </h2>
-          {archive.length === 0 ? (
-            <p className="mt-4 text-xs text-[#64748B]">
-              Run your first collection to inspect Media &amp; Entertainment domain scoring.
-            </p>
-          ) : (
-            <div className="mt-4 space-y-3 text-xs">
-              {[
-                { label: 'High Media Relevance (70–100)', count: stats.mediaBuckets.high, color: '#E11D48' },
-                { label: 'Moderate Media Relevance (40–69)', count: stats.mediaBuckets.medium, color: '#6558F5' },
-                { label: 'General AI (0–39)', count: stats.mediaBuckets.low, color: '#94A3B8' },
-              ].map((row) => {
-                const pct = archive.length > 0 ? Math.round((row.count / archive.length) * 100) : 0;
-                return (
-                  <div key={row.label}>
-                    <div className="flex justify-between text-[#334155]">
-                      <span>{row.label}</span>
-                      <span className="font-mono-tabular font-semibold">
-                        {row.count} ({pct}%)
-                      </span>
-                    </div>
-                    <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
-                      <div
-                        className="h-full rounded-full"
-                        style={{ width: `${pct}%`, backgroundColor: row.color }}
-                      />
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          )}
         </div>
       </div>
 
@@ -683,108 +585,219 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         )}
       </div>
 
-      {/* Category & Region Distribution + Recent Priority Feed */}
-      <div className="grid gap-6 lg:grid-cols-3">
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
+      {/* Top Developments (with Relevance & Confidence) */}
+      <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-display text-base font-semibold text-[#182235]">
-            Category &amp; Region Breakdown
+            Top Developments
           </h2>
-          {archive.length === 0 ? (
-            <p className="mt-4 text-xs text-[#64748B]">No collected articles yet.</p>
-          ) : (
-            <>
-              <div className="mt-4 space-y-2.5 text-xs">
-                {[
-                  { name: 'AI Companies & Labs', count: stats.companiesLabs },
-                  { name: 'AI Research & Academia', count: stats.researchAcademia },
-                  { name: 'Global AI & Technology News', count: stats.globalNews },
-                  { name: 'Media & Entertainment AI', count: stats.mediaEntertainment },
-                  { name: 'Major Studios & Entertainment Giants', count: stats.majorStudios },
-                  { name: 'AI Products & Developer Tools', count: stats.productsTools },
-                ].map((c) => (
-                  <div key={c.name} className="flex items-center justify-between border-b border-[#F1F5F9] pb-2">
-                    <span className="text-[#334155]">{c.name}</span>
-                    <span className="font-mono-tabular font-semibold text-[#182235]">{c.count}</span>
+          <span className="text-xs text-[#64748B]">
+            Ranked by priority with industry relevance &amp; match confidence
+          </span>
+        </div>
+
+        {recentHighPriority.length === 0 ? (
+          <div className="mt-4 rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center">
+            <p className="text-sm font-medium text-[#182235]">No intelligence articles collected yet</p>
+            <p className="mt-1 text-xs text-[#64748B]">
+              Run a live collection across your verified RSS, Atom, and arXiv sources to populate your archive.
+            </p>
+            <button
+              type="button"
+              onClick={onRunCollection}
+              disabled={isCollecting}
+              className="mt-4 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6]"
+            >
+              {isCollecting ? 'Collecting Feeds…' : 'Run Collection Now'}
+            </button>
+          </div>
+        ) : (
+          <div className="mt-4 divide-y divide-[#E5EAF2]">
+            {recentHighPriority.map((article) => {
+              const rel = computeIndustryRelevance(article);
+              return (
+                <div key={article.articleId} className="py-3.5 first:pt-0 last:pb-0">
+                  <a
+                    href={article.articleUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-baseline gap-1.5 text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
+                  >
+                    <span>{article.headline}</span>
+                    <ExternalLink className="h-3 w-3 shrink-0 self-center text-[#94A3B8]" />
+                  </a>
+                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
+                    <span className="font-medium text-[#334155]">{article.publisher}</span>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      title={rel.note}
+                      className={`font-semibold ${
+                        rel.level === 'High'
+                          ? 'text-[#E11D48]'
+                          : rel.level === 'Medium'
+                            ? 'text-[#6558F5]'
+                            : 'text-[#64748B]'
+                      }`}
+                    >
+                      {rel.label}
+                    </span>
+                    <span aria-hidden="true">·</span>
+                    <span className="text-[#475569]">{rel.confidenceLabel}</span>
+                    <span aria-hidden="true">·</span>
+                    <span className="font-mono-tabular">
+                      {new Date(article.publicationDate).toLocaleDateString()}
+                    </span>
                   </div>
-                ))}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Archive, Schedule & Distribution Details */}
+      <div className="rounded-xl border border-[#E5EAF2] bg-white">
+        <button
+          type="button"
+          onClick={() => setShowDetails((prev) => !prev)}
+          aria-expanded={showDetails}
+          className="flex w-full items-center justify-between px-5 py-3.5 text-left text-xs font-semibold text-[#334155] hover:bg-slate-50 rounded-xl"
+        >
+          <span>
+            Archive, Schedule &amp; Source Details ({stats.totalArchived} archived ·{' '}
+            {settings.automationActive ? 'Daily trigger active' : 'Trigger paused'})
+          </span>
+          {showDetails ? (
+            <ChevronUp className="h-4 w-4 text-[#64748B]" />
+          ) : (
+            <ChevronDown className="h-4 w-4 text-[#64748B]" />
+          )}
+        </button>
+
+        {showDetails && (
+          <div className="space-y-5 border-t border-[#E5EAF2] p-5 text-xs">
+            <div className="grid gap-4 sm:grid-cols-3">
+              <div>
+                <div className="text-[#64748B]">Last Collection Run</div>
+                <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
+                  {latestLog
+                    ? `${latestLog.executionStatus} · ${latestLog.articlesAccepted} accepted`
+                    : 'Not run yet'}
+                </div>
+                {latestLog && (
+                  <div className="font-mono-tabular mt-0.5 text-[#64748B]">
+                    {new Date(latestLog.executionEnd).toLocaleString()}
+                  </div>
+                )}
               </div>
 
-              <div className="mt-5">
-                <div className="text-xs font-semibold text-[#64748B]">By Source Region</div>
-                <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-[#334155]">
-                  {stats.regions.map(([reg, count]) => (
-                    <span key={reg}>
-                      {reg}: <strong className="font-mono-tabular">{count}</strong>
-                    </span>
-                  ))}
+              <div>
+                <div className="text-[#64748B]">Next Scheduled Update</div>
+                <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
+                  {settings.automationActive
+                    ? settings.nextScheduledRun ||
+                      `${settings.timezone} · ${String(settings.deliveryHour).padStart(2, '0')}:00`
+                    : 'Automation Paused'}
+                </div>
+                <div className="mt-0.5 text-[#64748B]">
+                  Recipient: {settings.recipientEmail || 'Unset'}
                 </div>
               </div>
-            </>
-          )}
-        </div>
 
-        <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 lg:col-span-2">
-          <h2 className="font-display text-base font-semibold text-[#182235]">
-            Recent Important Developments
-          </h2>
-
-          {recentHighPriority.length === 0 ? (
-            <div className="mt-6 rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center">
-              <p className="text-sm font-medium text-[#182235]">No intelligence articles collected yet</p>
-              <p className="mt-1 text-xs text-[#64748B]">
-                Run a live collection across your verified RSS, Atom, and arXiv sources to populate your archive.
-              </p>
-              <button
-                type="button"
-                onClick={onRunCollection}
-                disabled={isCollecting}
-                className="mt-4 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6]"
-              >
-                {isCollecting ? 'Collecting Feeds…' : 'Run Collection Now'}
-              </button>
+              <div>
+                <div className="text-[#64748B]">Source Health</div>
+                <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
+                  <span className="text-[#21A67A]">{stats.healthySourcesCount} Valid</span>
+                  {' · '}
+                  <span className={stats.failedSourcesCount > 0 ? 'text-[#DC5555]' : ''}>
+                    {stats.failedSourcesCount} Failed
+                  </span>
+                </div>
+              </div>
             </div>
-          ) : (
-            <div className="mt-4 divide-y divide-[#E5EAF2]">
-              {recentHighPriority.map((article) => {
-                const rel = computeIndustryRelevance(article);
-                return (
-                  <div key={article.articleId} className="py-3.5 first:pt-0 last:pb-0">
-                    <a
-                      href={article.articleUrl}
-                      target="_blank"
-                      rel="noreferrer"
-                      className="text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
+
+            <div className="grid gap-6 border-t border-[#E5EAF2] pt-4 lg:grid-cols-2">
+              <div>
+                <div className="font-semibold text-[#182235]">Media Relevance Distribution</div>
+                {archive.length === 0 ? (
+                  <p className="mt-2 text-[#64748B]">Run a collection to inspect distribution.</p>
+                ) : (
+                  <div className="mt-3 space-y-2.5">
+                    {[
+                      {
+                        label: 'High Media Relevance (70–100)',
+                        count: stats.mediaBuckets.high,
+                        color: '#E11D48',
+                      },
+                      {
+                        label: 'Moderate Media Relevance (40–69)',
+                        count: stats.mediaBuckets.medium,
+                        color: '#6558F5',
+                      },
+                      {
+                        label: 'General AI (0–39)',
+                        count: stats.mediaBuckets.low,
+                        color: '#94A3B8',
+                      },
+                    ].map((row) => {
+                      const pct =
+                        archive.length > 0 ? Math.round((row.count / archive.length) * 100) : 0;
+                      return (
+                        <div key={row.label}>
+                          <div className="flex justify-between text-[#334155]">
+                            <span>{row.label}</span>
+                            <span className="font-mono-tabular font-semibold">
+                              {row.count} ({pct}%)
+                            </span>
+                          </div>
+                          <div className="mt-1 h-1.5 w-full overflow-hidden rounded-full bg-slate-100">
+                            <div
+                              className="h-full rounded-full"
+                              style={{ width: `${pct}%`, backgroundColor: row.color }}
+                            />
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="font-semibold text-[#182235]">Category &amp; Region Breakdown</div>
+                <div className="mt-3 space-y-1.5">
+                  {[
+                    { name: 'AI Companies & Labs', count: stats.companiesLabs },
+                    { name: 'AI Research & Academia', count: stats.researchAcademia },
+                    { name: 'Global AI & Technology News', count: stats.globalNews },
+                    { name: 'Media & Entertainment AI', count: stats.mediaEntertainment },
+                    { name: 'Major Studios & Entertainment Giants', count: stats.majorStudios },
+                    { name: 'AI Products & Developer Tools', count: stats.productsTools },
+                  ].map((c) => (
+                    <div
+                      key={c.name}
+                      className="flex items-center justify-between border-b border-[#F1F5F9] pb-1.5"
                     >
-                      {article.headline}
-                    </a>
-                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
-                      <span className="font-medium text-[#334155]">{article.publisher}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{article.primaryCategory}</span>
-                      <span aria-hidden="true">·</span>
-                      <span
-                        title={rel.note}
-                        className={`font-semibold ${
-                          rel.level === 'High'
-                            ? 'text-[#E11D48]'
-                            : rel.level === 'Medium'
-                              ? 'text-[#6558F5]'
-                              : 'text-[#64748B]'
-                        }`}
-                      >
-                        {rel.label}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono-tabular">
-                        {new Date(article.publicationDate).toLocaleDateString()}
+                      <span className="text-[#334155]">{c.name}</span>
+                      <span className="font-mono-tabular font-semibold text-[#182235]">
+                        {c.count}
                       </span>
                     </div>
+                  ))}
+                </div>
+                {stats.regions.length > 0 && (
+                  <div className="mt-3 flex flex-wrap gap-x-4 gap-y-1 text-[#475569]">
+                    {stats.regions.map(([reg, count]) => (
+                      <span key={reg}>
+                        {reg}: <strong className="font-mono-tabular">{count}</strong>
+                      </span>
+                    ))}
                   </div>
-                );
-              })}
+                )}
+              </div>
             </div>
-          )}
-        </div>
+          </div>
+        )}
       </div>
     </div>
   );
