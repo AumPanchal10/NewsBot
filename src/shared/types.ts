@@ -70,6 +70,62 @@ export interface ArticleRecord {
   duplicateGroupId: string;
   relatedCoverage: RelatedCoverage[];
   manuallyRecategorized?: boolean;
+  aiAnalysis?: ArticleAiAnalysis;
+}
+
+export type IndustryRelevanceArea =
+  | 'localization'
+  | 'production'
+  | 'streaming'
+  | 'advertising'
+  | 'discovery'
+  | 'infrastructure'
+  | 'studios'
+  | 'research'
+  | 'technology';
+
+export interface IndustryRelevanceInfo {
+  level: 'High' | 'Medium' | 'Low';
+  area: IndustryRelevanceArea;
+  label: string;
+  note: string;
+}
+
+export interface ArticleAiAnalysis {
+  analyzedAt: string;
+  model: string;
+  whyItMatters: {
+    whatHappened: string;
+    whyItMatters: string;
+    whoIsAffected: string;
+    whatCouldHappenNext: string;
+  };
+  industryImpact: {
+    affectedAreas: string[];
+    opportunities: string[];
+    risks: string[];
+    practicalApplications: string[];
+    studioStreamingNote: string;
+  };
+}
+
+export interface WeeklyExecutiveBriefing {
+  briefingId: string;
+  generatedAt: string;
+  model: string;
+  periodLabel: string;
+  articleCountAnalyzed: number;
+  fiveImportantDevelopments: Array<{
+    headline: string;
+    publisher: string;
+    articleUrl: string;
+    summary: string;
+    relevanceLabel: string;
+  }>;
+  emergingTrends: string[];
+  industryImplications: string[];
+  notableCompanyAnnouncements: string[];
+  discussionQuestions: string[];
 }
 
 export interface CategoryRuleConfig {

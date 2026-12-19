@@ -6,6 +6,19 @@ import zlib from 'node:zlib';
 
 const ALLOWED_PROTOCOLS = new Set(['https:', 'http:']);
 const REDIRECT_STATUS_CODES = new Set([301, 302, 303, 307, 308]);
+const DEFAULT_DNS_TIMEOUT_MS = 5000;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, message: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export interface DnsRecord {
   address: string;
@@ -191,7 +204,7 @@ const defaultDnsResolver: DnsResolverFn = async (hostname: string) => {
 
 export async function resolveAndValidateOutboundUrl(
   rawUrl: string,
-  options: { requireHttps?: boolean; dnsResolver?: DnsResolverFn } = {}
+  options: { requireHttps?: boolean; dnsResolver?: DnsResolverFn; dnsTimeoutMs?: number } = {}
 ): Promise<ResolvedOutboundTarget> {
   const check = validateExternalFeedUrl(rawUrl, { requireHttps: options.requireHttps });
   if (!check.valid || !check.normalizedUrl) {
@@ -215,7 +228,12 @@ export async function resolveAndValidateOutboundUrl(
   }
 
   const resolver = options.dnsResolver || defaultDnsResolver;
-  const records = await resolver(host);
+  const dnsTimeoutMs = options.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
+  const records = await withTimeout(
+    resolver(host),
+    dnsTimeoutMs,
+    `DNS resolution timed out after ${dnsTimeoutMs}ms for host ${host}.`
+  );
   if (!records || records.length === 0) {
     throw new Error(`DNS resolution failed for host ${host}.`);
   }
@@ -243,10 +261,12 @@ export async function assertSafeOutboundHost(rawUrl: string): Promise<URL> {
 
 export interface PinnedFetchOptions {
   timeoutMs?: number;
+  dnsTimeoutMs?: number;
   maxBytes?: number;
   maxRedirects?: number;
   headers?: Record<string, string>;
   requireHttps?: boolean;
+  allowHttpDowngrade?: boolean;
   dnsResolver?: DnsResolverFn;
 }
 
@@ -383,8 +403,10 @@ export async function safeFetchWithPinnedDns(
   options: PinnedFetchOptions = {}
 ): Promise<PinnedFetchResult> {
   const timeoutMs = options.timeoutMs ?? 10000;
+  const dnsTimeoutMs = options.dnsTimeoutMs ?? DEFAULT_DNS_TIMEOUT_MS;
   const maxBytes = options.maxBytes ?? 2.5 * 1024 * 1024;
   const maxRedirects = options.maxRedirects ?? 5;
+  const allowHttpDowngrade = options.allowHttpDowngrade ?? false;
   const headers = options.headers ?? {};
 
   let currentUrl = rawUrl;
@@ -394,6 +416,7 @@ export async function safeFetchWithPinnedDns(
     const target = await resolveAndValidateOutboundUrl(currentUrl, {
       requireHttps: hop === 0 ? options.requireHttps : false,
       dnsResolver: options.dnsResolver,
+      dnsTimeoutMs,
     });
 
     const response = await readSingleHopWithPinnedIp(target, timeoutMs, maxBytes, headers);
@@ -406,6 +429,14 @@ export async function safeFetchWithPinnedDns(
         nextUrl = new URL(response.location, target.url.toString()).toString();
       } catch {
         throw new Error('Feed returned an invalid redirect Location URL.');
+      }
+      const parsedNext = new URL(nextUrl);
+      if (
+        !allowHttpDowngrade &&
+        target.url.protocol === 'https:' &&
+        parsedNext.protocol === 'http:'
+      ) {
+        throw new Error('Blocked insecure HTTPS-to-HTTP redirect downgrade.');
       }
       redirectChain.push(target.url.toString());
       currentUrl = nextUrl;

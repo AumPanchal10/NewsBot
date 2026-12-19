@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import {
+  Check,
   Compass,
   Copy,
   ExternalLink,
@@ -28,6 +29,7 @@ import type {
   EmailDeliveryProvider,
   ExecutionLog,
   NoNewsBehavior,
+  PrimaryCategory,
   RegionCode,
   ServerEmailCapabilities,
   SourceRecord,
@@ -78,6 +80,15 @@ const TIMEZONES = [
   'UTC',
 ];
 
+const BRIEFING_TOPICS: Array<{ id: string; label: string; category: PrimaryCategory }> = [
+  { id: 'labs', label: 'AI Companies & Labs', category: 'AI Companies & Labs' },
+  { id: 'research', label: 'AI Research & Academia', category: 'AI Research & Academia' },
+  { id: 'global', label: 'Business & Technology News', category: 'Global AI & Technology News' },
+  { id: 'media', label: 'Media & Entertainment AI', category: 'Media & Entertainment AI' },
+  { id: 'studios', label: 'Streaming, OTT & Major Studios', category: 'Major Studios & Entertainment Giants' },
+  { id: 'tools', label: 'AI Products & Developer Tools', category: 'AI Products & Developer Tools' },
+];
+
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   user,
   onUserUpdated,
@@ -96,13 +107,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onReplayTour,
   onNotify,
 }) => {
-  const [activeTab, setActiveTab] = useState<'general' | 'team' | 'logs'>('general');
+  const [activeTab, setActiveTab] = useState<'briefing' | 'integrations' | 'advanced'>('briefing');
   const isAdmin = (user.role || 'admin') === 'admin';
 
   const [workspaceName, setWorkspaceName] = useState(
     settings.workspaceName || user.activeWorkspaceName || 'Primary Intelligence Workspace'
   );
   const [recipientEmail, setRecipientEmail] = useState(settings.recipientEmail);
+  const [enabledCategories, setEnabledCategories] = useState<PrimaryCategory[]>(
+    settings.enabledCategories || []
+  );
   const [deliveryProvider, setDeliveryProvider] = useState<EmailDeliveryProvider>(
     settings.emailDeliveryProvider || 'auto'
   );
@@ -144,6 +158,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   useEffect(() => {
     setWorkspaceName(settings.workspaceName || user.activeWorkspaceName || 'Primary Intelligence Workspace');
     setRecipientEmail(settings.recipientEmail);
+    setEnabledCategories(settings.enabledCategories || []);
     setDeliveryProvider(settings.emailDeliveryProvider || 'auto');
     setTimezone(settings.timezone);
     setDeliveryHour(settings.deliveryHour);
@@ -167,10 +182,28 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   };
 
   useEffect(() => {
-    if (activeTab === 'team') {
+    if (activeTab === 'advanced') {
       loadMembers();
     }
   }, [activeTab, user.activeWorkspaceId]);
+
+  const timezoneList = TIMEZONES.includes(timezone) ? TIMEZONES : [timezone, ...TIMEZONES];
+
+  const toggleCategory = (cat: PrimaryCategory) => {
+    setEnabledCategories((prev) =>
+      prev.includes(cat) ? prev.filter((item) => item !== cat) : [...prev, cat]
+    );
+  };
+
+  const toggleRegion = (code: RegionCode) => {
+    setRegions((prev) =>
+      prev.includes(code)
+        ? prev.length > 1
+          ? prev.filter((r) => r !== code)
+          : prev
+        : [...prev, code]
+    );
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -178,11 +211,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       onNotify('Only workspace Admins can save workspace settings.', 'error');
       return;
     }
+    if (enabledCategories.length === 0) {
+      onNotify('Keep at least one briefing topic enabled.', 'error');
+      return;
+    }
     setSaving(true);
     try {
       await api.updateSettings({
         workspaceName: workspaceName.trim(),
         recipientEmail: recipientEmail.trim(),
+        enabledCategories,
         emailDeliveryProvider: deliveryProvider,
         timezone,
         deliveryHour,
@@ -196,6 +234,26 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       onNotify('Settings saved successfully.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save settings.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleAutomation = async () => {
+    if (!isAdmin) {
+      onNotify('Only workspace Admins can toggle daily automation.', 'error');
+      return;
+    }
+    setSaving(true);
+    try {
+      await api.updateSettings({ automationActive: !settings.automationActive });
+      await onRefresh();
+      onNotify(
+        !settings.automationActive ? 'Daily briefing resumed.' : 'Daily briefing paused.',
+        'info'
+      );
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to update schedule.', 'error');
     } finally {
       setSaving(false);
     }
@@ -229,8 +287,8 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setConfirmNewPassword('');
       onNotify(
         user.hasPassword
-          ? 'Login password updated successfully.'
-          : 'Login password created. You can now sign in with Email ID & Password.',
+          ? 'Password updated successfully.'
+          : 'Password created. You can now sign in with Email ID & Password.',
         'success'
       );
     } catch (err) {
@@ -240,82 +298,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  const handleToggleAutomation = async () => {
-    if (!isAdmin) {
-      onNotify('Only workspace Admins can toggle daily automation.', 'error');
-      return;
-    }
-    setSaving(true);
-    try {
-      await api.updateSettings({ automationActive: !settings.automationActive });
-      await onRefresh();
-      onNotify(
-        settings.automationActive ? 'Daily automation paused.' : 'Daily automation resumed.',
-        'info'
-      );
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to update schedule.', 'error');
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  const canSendViaServer = emailCapabilities.anyConfigured && deliveryProvider !== 'gmail';
-
-  const handleConfirmTestEmail = () => {
-    if (!recipientEmail.trim()) {
-      onNotify('Enter a recipient email address first.', 'error');
-      return;
-    }
-    if (!canSendViaServer && !accessToken) {
-      onNotify('Configure a server email provider secret or connect Google Workspace to send a test email.', 'error');
-      return;
-    }
-
-    const viaLabel = canSendViaServer ? 'Server Email Provider' : 'Gmail';
-    setConfirmModal({
-      title: `Send Test Email via ${viaLabel}?`,
-      description: `Verify ${viaLabel} delivery to ${recipientEmail.trim()}.`,
-      details: [`Recipient: ${recipientEmail.trim()}`, `Timezone: ${timezone} · ${String(deliveryHour).padStart(2, '0')}:00`],
-      onConfirm: async () => {
-        setSaving(true);
-        try {
-          if (canSendViaServer) {
-            const res = await api.sendDigestViaServer({ isTest: true, toEmail: recipientEmail.trim() });
-            onNotify(`Test email dispatched via ${res.provider} to ${recipientEmail.trim()}.`, 'success');
-          } else if (accessToken) {
-            await sendHtmlEmailViaGmail({
-              accessToken,
-              toEmail: recipientEmail.trim(),
-              subject: 'AI Intelligence Daily — Settings Test Email',
-              textBody: 'Your AI Intelligence Daily settings and Gmail integration are verified.',
-              htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:560px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">AI Intelligence Daily</h2><p style="margin:0;color:#334155;font-size:14px;">Delivery test verified for ${recipientEmail.trim()} (${timezone} at ${String(deliveryHour).padStart(2, '0')}:00).</p></div></div>`,
-            });
-            onNotify(`Test email sent via Gmail to ${recipientEmail.trim()}.`, 'success');
-          }
-        } catch (err) {
-          onNotify(err instanceof Error ? err.message : 'Test email failed.', 'error');
-        } finally {
-          setSaving(false);
-          setConfirmModal(null);
-        }
-      },
-    });
-  };
-
-  const handleConfirmSyncSheets = () => {
+  const handleSyncSheet = () => {
     if (!accessToken) {
-      onNotify('Connect Google Workspace above first to sync Google Sheets.', 'error');
+      onNotify('Connect Google Workspace first to sync your spreadsheet.', 'error');
       return;
     }
     setConfirmModal({
-      title: settings.spreadsheetId ? 'Synchronize Google Sheets Archive?' : 'Create AI Intelligence Database Sheet?',
-      description: 'Write current archive, source registry, settings, execution logs, category config, and weekly insights to Google Sheets.',
-      details: [`Articles: ${archive.length} · Sources: ${sources.length} · Logs: ${logs.length}`],
+      title: settings.spreadsheetId ? 'Sync Intelligence Spreadsheet?' : 'Create Intelligence Spreadsheet?',
+      description: settings.spreadsheetId
+        ? 'Updates your linked Google Sheet with the latest archive, sources, settings, and logs.'
+        : 'Creates a new "AI Intelligence Database" spreadsheet in your Google Drive.',
+      details: [
+        `Active sources: ${sources.length} · Archived articles: ${archive.length}`,
+        `Weekly insights bookmarked: ${weeklyInsights.length}`,
+      ],
       onConfirm: async () => {
         setSaving(true);
         try {
-          const res = await createOrSyncIntelligenceSpreadsheet({
+          const result = await createOrSyncIntelligenceSpreadsheet({
             accessToken,
             existingSpreadsheetId: settings.spreadsheetId,
             settings,
@@ -326,13 +326,13 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             weeklyInsights,
           });
           await api.updateSettings({
-            spreadsheetId: res.spreadsheetId,
-            spreadsheetUrl: res.spreadsheetUrl,
+            spreadsheetId: result.spreadsheetId,
+            spreadsheetUrl: result.spreadsheetUrl,
           });
           await onRefresh();
-          onNotify(`Synced ${res.rowsWritten} rows to Google Sheets.`, 'success');
+          onNotify(`Google Sheet synced (${result.rowsWritten} rows).`, 'success');
         } catch (err) {
-          onNotify(err instanceof Error ? err.message : 'Sheets sync failed.', 'error');
+          onNotify(err instanceof Error ? err.message : 'Google Sheets sync failed.', 'error');
         } finally {
           setSaving(false);
           setConfirmModal(null);
@@ -341,12 +341,38 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     });
   };
 
-  const handleInviteMember = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!inviteEmail.trim()) {
-      onNotify('Enter the member email address.', 'error');
+  const handleSendTestEmail = async () => {
+    const clean = recipientEmail.trim();
+    if (!clean) {
+      onNotify('Enter a recipient email address first.', 'error');
       return;
     }
+    setSaving(true);
+    try {
+      if (emailCapabilities.anyConfigured && deliveryProvider !== 'gmail') {
+        const res = await api.sendDigestViaServer({ isTest: true, toEmail: clean });
+        onNotify(`Test email sent via ${res.provider} to ${clean}.`, 'success');
+      } else if (accessToken) {
+        await sendHtmlEmailViaGmail({
+          accessToken,
+          toEmail: clean,
+          subject: 'AI Intelligence Daily — Delivery Test',
+          textBody: `Gmail delivery verified for ${clean} (${timezone} at ${String(deliveryHour).padStart(2, '0')}:00).`,
+          htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;"><h2 style="margin:0 0 8px;">AI Intelligence Daily</h2><p style="color:#475569;">Gmail delivery verified for <strong>${clean}</strong> (${timezone} at ${String(deliveryHour).padStart(2, '0')}:00).</p></div>`,
+        });
+        onNotify(`Test email sent via Gmail to ${clean}.`, 'success');
+      } else {
+        onNotify('Connect Google Workspace or configure a server email provider first.', 'error');
+      }
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Failed to send test email.', 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleInviteMember = async (e: React.FormEvent) => {
+    e.preventDefault();
     setTeamBusy(true);
     try {
       const res = await api.inviteMember({
@@ -357,8 +383,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       setMembers(res.members);
       setInviteName('');
       setInviteEmail('');
-      await onRefresh();
-      onNotify(`Added ${inviteEmail.trim()} as ${inviteRole}.`, 'success');
+      onNotify('Workspace member invited.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to invite member.', 'error');
     } finally {
@@ -366,12 +391,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  const handleRoleChange = async (memberKey: string, nextRole: WorkspaceRole) => {
+  const handleChangeRole = async (memberKey: string, role: WorkspaceRole) => {
     setTeamBusy(true);
     try {
-      const res = await api.updateMemberRole(memberKey, nextRole);
+      const res = await api.updateMemberRole(memberKey, role);
       setMembers(res.members);
-      await onRefresh();
       onNotify('Member role updated.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to update role.', 'error');
@@ -380,13 +404,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  const handleRemoveMember = async (memberKey: string, memberEmail: string) => {
+  const handleRemoveMember = async (memberKey: string) => {
     setTeamBusy(true);
     try {
       const res = await api.removeMember(memberKey);
       setMembers(res.members);
-      await onRefresh();
-      onNotify(`Removed ${memberEmail} from workspace.`, 'info');
+      onNotify('Member removed from workspace.', 'info');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to remove member.', 'error');
     } finally {
@@ -394,620 +417,471 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     }
   };
 
-  const handleIssueMemberReset = async (memberKey: string) => {
+  const handleIssueResetToken = async (memberKey: string) => {
     setTeamBusy(true);
     try {
       const res = await api.createMemberResetLink(memberKey);
       setIssuedResetInfo(res);
-      onNotify(`Generated 15-minute reset code for ${res.email}.`, 'success');
+      onNotify(`Issued temporary reset code for ${res.email}.`, 'success');
     } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Failed to generate reset code.', 'error');
+      onNotify(err instanceof Error ? err.message : 'Failed to issue reset code.', 'error');
     } finally {
       setTeamBusy(false);
     }
   };
 
-  const providerSummary = [
-    emailCapabilities.resendConfigured ? 'Resend (Active)' : null,
-    emailCapabilities.sendgridConfigured ? 'SendGrid (Active)' : null,
-    emailCapabilities.postmarkConfigured ? 'Postmark (Active)' : null,
-  ]
-    .filter(Boolean)
-    .join(', ');
+  const copyResetToken = () => {
+    if (!issuedResetInfo) return;
+    navigator.clipboard?.writeText(issuedResetInfo.resetToken).catch(() => undefined);
+    onNotify('Reset code copied to clipboard.', 'info');
+  };
 
   return (
-    <div className="mx-auto max-w-4xl space-y-6">
+    <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#182235]">Settings</h1>
           <p className="mt-1 text-sm text-[#64748B]">
-            Manage your account, server email delivery, team roles, schedule, and execution logs.
+            Manage your daily briefing, optional integrations, and advanced workspace controls.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2.5">
-          {onReplayTour && (
+        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+          {[
+            { id: 'briefing' as const, label: 'My Briefing' },
+            { id: 'integrations' as const, label: 'Integrations' },
+            { id: 'advanced' as const, label: 'Advanced' },
+          ].map((tab) => (
             <button
+              key={tab.id}
               type="button"
-              onClick={onReplayTour}
-              className="inline-flex items-center gap-2 rounded-lg border border-[#E5EAF2] bg-white px-3.5 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 whitespace-nowrap"
-            >
-              <Compass className="h-4 w-4 text-[#6558F5]" />
-              Replay Interface Tour
-            </button>
-          )}
-          {isAdmin && (
-            <button
-              type="button"
-              onClick={handleToggleAutomation}
-              disabled={saving}
-              className={`inline-flex items-center gap-2 rounded-lg px-4 py-2 text-xs font-semibold whitespace-nowrap ${
-                settings.automationActive
-                  ? 'border border-[#E5EAF2] bg-white text-[#182235] hover:bg-slate-50'
-                  : 'bg-[#21A67A] text-white hover:bg-[#1A8A65]'
+              onClick={() => setActiveTab(tab.id)}
+              className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                activeTab === tab.id
+                  ? 'bg-white text-[#182235] shadow-sm'
+                  : 'text-[#64748B] hover:text-[#182235]'
               }`}
             >
-              {settings.automationActive ? (
-                <>
-                  <PauseCircle className="h-4 w-4 text-[#D97706]" />
-                  Pause Daily Automation
-                </>
-              ) : (
-                <>
-                  <PlayCircle className="h-4 w-4" />
-                  Resume Daily Automation
-                </>
-              )}
+              {tab.label}
             </button>
-          )}
+          ))}
         </div>
       </div>
 
-      {/* Section Tabs: Preferences & Account | Team & Roles | Execution Logs */}
-      <div className="inline-flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-        <button
-          type="button"
-          onClick={() => setActiveTab('general')}
-          className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-            activeTab === 'general' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B] hover:text-[#182235]'
-          }`}
-        >
-          Preferences &amp; Account
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('team')}
-          className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-            activeTab === 'team' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B] hover:text-[#182235]'
-          }`}
-        >
-          Team &amp; Roles
-        </button>
-        <button
-          type="button"
-          onClick={() => setActiveTab('logs')}
-          className={`rounded-md px-4 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-            activeTab === 'logs' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B] hover:text-[#182235]'
-          }`}
-        >
-          Execution Logs ({logs.length})
-        </button>
-      </div>
-
-      {activeTab === 'logs' ? (
-        <ExecutionLogs logs={logs} />
-      ) : activeTab === 'team' ? (
+      {/* GROUP 1: MY BRIEFING */}
+      {activeTab === 'briefing' && (
         <div className="space-y-6">
-          {/* Invite Member Card */}
-          <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
+          <form
+            onSubmit={handleSave}
+            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-6"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E5EAF2] pb-4">
               <div>
                 <h2 className="font-display text-base font-semibold text-[#182235]">
-                  Workspace Members · {settings.workspaceName || user.activeWorkspaceName}
+                  Daily Briefing Preferences
                 </h2>
                 <p className="mt-0.5 text-xs text-[#64748B]">
-                  Your role: <strong className="text-[#182235]">{user.role || 'admin'}</strong> · Admins manage team &amp; schedule; Editors curate sources &amp; insights; Viewers read briefings.
+                  Choose what topics appear, where the digest goes, and when it arrives.
                 </p>
               </div>
-            </div>
-
-            {isAdmin && (
-              <form onSubmit={handleInviteMember} className="grid gap-3 border-t border-[#E5EAF2] pt-4 sm:grid-cols-4">
-                <div>
-                  <label htmlFor="inv-name" className="block text-xs font-semibold text-[#182235]">
-                    Member Name
-                  </label>
-                  <input
-                    id="inv-name"
-                    type="text"
-                    value={inviteName}
-                    onChange={(e) => setInviteName(e.target.value)}
-                    placeholder="Jordan Lee"
-                    disabled={teamBusy}
-                    className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="inv-email" className="block text-xs font-semibold text-[#182235]">
-                    Email ID
-                  </label>
-                  <input
-                    id="inv-email"
-                    type="email"
-                    value={inviteEmail}
-                    onChange={(e) => setInviteEmail(e.target.value)}
-                    placeholder="jordan@company.com"
-                    disabled={teamBusy}
-                    className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="inv-role" className="block text-xs font-semibold text-[#182235]">
-                    Role
-                  </label>
-                  <select
-                    id="inv-role"
-                    value={inviteRole}
-                    onChange={(e) => setInviteRole(e.target.value as WorkspaceRole)}
-                    disabled={teamBusy}
-                    className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm"
-                  >
-                    <option value="editor">Editor</option>
-                    <option value="viewer">Viewer</option>
-                    <option value="admin">Admin</option>
-                  </select>
-                </div>
-                <div className="flex items-end">
-                  <button
-                    type="submit"
-                    disabled={teamBusy}
-                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-60 whitespace-nowrap"
-                  >
-                    <UserPlus className="h-3.5 w-3.5" />
-                    Add Member
-                  </button>
-                </div>
-              </form>
-            )}
-
-            {issuedResetInfo && (
-              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#6558F5]/40 bg-indigo-50/50 p-3.5 text-xs">
-                <div>
-                  <div className="font-semibold text-[#182235]">
-                    Reset Code for {issuedResetInfo.email} (valid {issuedResetInfo.expiresInMinutes} min)
-                  </div>
-                  <div className="font-mono-tabular mt-1 text-[#475569]">{issuedResetInfo.resetToken}</div>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      navigator.clipboard?.writeText(issuedResetInfo.resetToken);
-                      onNotify('Reset code copied to clipboard.', 'success');
-                    }}
-                    className="inline-flex items-center gap-1 rounded-lg border border-[#E5EAF2] bg-white px-3 py-1.5 font-semibold text-[#182235] hover:bg-slate-50"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                    Copy Code
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setIssuedResetInfo(null)}
-                    className="text-[#64748B] hover:text-[#182235]"
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            )}
-
-            {/* Members Table */}
-            <div className="overflow-x-auto border-t border-[#E5EAF2] pt-3">
-              {loadingMembers ? (
-                <div className="py-6 text-center text-xs text-[#64748B]">Loading team members…</div>
-              ) : (
-                <table className="w-full text-left text-xs">
-                  <thead>
-                    <tr className="border-b border-[#E5EAF2] text-[#64748B]">
-                      <th className="py-2.5 pr-4 font-semibold">Member</th>
-                      <th className="py-2.5 pr-4 font-semibold">Email ID</th>
-                      <th className="py-2.5 pr-4 font-semibold">Role</th>
-                      <th className="py-2.5 pr-4 font-semibold">Status</th>
-                      {isAdmin && <th className="py-2.5 text-right font-semibold">Actions</th>}
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {members.map((m) => (
-                      <tr key={m.email} className="border-b border-[#E5EAF2] last:border-b-0">
-                        <td className="py-3 pr-4 font-medium text-[#182235]">{m.name}</td>
-                        <td className="py-3 pr-4 text-[#475569]">{m.email}</td>
-                        <td className="py-3 pr-4">
-                          {isAdmin ? (
-                            <select
-                              value={m.role}
-                              disabled={teamBusy}
-                              onChange={(e) => handleRoleChange(m.email, e.target.value as WorkspaceRole)}
-                              className="rounded-md border border-[#E5EAF2] bg-white px-2 py-1 text-xs font-medium text-[#182235]"
-                            >
-                              <option value="admin">Admin</option>
-                              <option value="editor">Editor</option>
-                              <option value="viewer">Viewer</option>
-                            </select>
-                          ) : (
-                            <span className="capitalize text-[#182235]">{m.role}</span>
-                          )}
-                        </td>
-                        <td className="py-3 pr-4 text-[#64748B]">
-                          {m.hasPassword ? 'Active' : 'Invited / Google'}
-                        </td>
-                        {isAdmin && (
-                          <td className="py-3 text-right">
-                            <div className="inline-flex items-center gap-2">
-                              {m.userId && !m.userId.startsWith('pending-') && (
-                                <button
-                                  type="button"
-                                  disabled={teamBusy}
-                                  onClick={() => handleIssueMemberReset(m.email)}
-                                  className="text-xs font-medium text-[#6558F5] hover:underline whitespace-nowrap"
-                                >
-                                  Reset Code
-                                </button>
-                              )}
-                              {m.email.toLowerCase() !== user.email.toLowerCase() && (
-                                <button
-                                  type="button"
-                                  disabled={teamBusy}
-                                  onClick={() => handleRemoveMember(m.email, m.email)}
-                                  aria-label={`Remove ${m.email}`}
-                                  className="rounded p-1 text-[#DC5555] hover:bg-red-50"
-                                >
-                                  <Trash2 className="h-3.5 w-3.5" />
-                                </button>
-                              )}
-                            </div>
-                          </td>
-                        )}
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              {isAdmin && (
+                <button
+                  type="button"
+                  onClick={handleToggleAutomation}
+                  disabled={saving}
+                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                    settings.automationActive
+                      ? 'border-[#E5EAF2] text-[#334155] hover:bg-slate-50'
+                      : 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
+                  }`}
+                >
+                  {settings.automationActive ? (
+                    <>
+                      <PauseCircle className="h-3.5 w-3.5" />
+                      Pause Daily Briefing
+                    </>
+                  ) : (
+                    <>
+                      <PlayCircle className="h-3.5 w-3.5" />
+                      Resume Daily Briefing
+                    </>
+                  )}
+                </button>
               )}
             </div>
-          </div>
-        </div>
-      ) : (
-        <div className="space-y-6">
-          {/* Account & Password Card */}
-          <form onSubmit={handlePasswordSubmit} className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="font-display text-base font-semibold text-[#182235]">
-                  Account &amp; Login Password
-                </h2>
-                <p className="mt-0.5 text-xs text-[#64748B]">
-                  Signed in as <strong className="text-[#182235]">{user.name}</strong> ({user.email})
-                </p>
-              </div>
-              <span className="text-xs font-medium text-[#21A67A]">
-                {user.hasPassword ? 'Email + Password Active' : 'Password Not Set Yet'}
-              </span>
-            </div>
 
-            <div className="grid gap-3 sm:grid-cols-3">
-              {user.hasPassword && (
-                <div>
-                  <label htmlFor="pw-current" className="block text-xs font-semibold text-[#182235]">
-                    Current Password
-                  </label>
-                  <input
-                    id="pw-current"
-                    type="password"
-                    value={currentPassword}
-                    onChange={(e) => setCurrentPassword(e.target.value)}
-                    placeholder="Current password"
-                    className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
-                  />
-                </div>
-              )}
-              <div>
-                <label htmlFor="pw-new" className="block text-xs font-semibold text-[#182235]">
-                  {user.hasPassword ? 'New Password' : 'Set Login Password'}
-                </label>
-                <input
-                  id="pw-new"
-                  type="password"
-                  value={newPassword}
-                  onChange={(e) => setNewPassword(e.target.value)}
-                  placeholder="Min 8 characters"
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label htmlFor="pw-confirm" className="block text-xs font-semibold text-[#182235]">
-                  Confirm Password
-                </label>
-                <input
-                  id="pw-confirm"
-                  type="password"
-                  value={confirmNewPassword}
-                  onChange={(e) => setConfirmNewPassword(e.target.value)}
-                  placeholder="Re-enter password"
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={savingPassword}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] bg-white px-4 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 whitespace-nowrap"
-              >
-                <KeyRound className="h-3.5 w-3.5 text-[#6558F5]" />
-                {savingPassword
-                  ? 'Updating…'
-                  : user.hasPassword
-                    ? 'Update Password'
-                    : 'Save Login Password'}
-              </button>
-            </div>
-          </form>
-
-          {/* Server-Side Automated Email Delivery Status Card */}
-          <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-2">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <h2 className="font-display text-base font-semibold text-[#182235]">
-                Server-Side Automated Email Delivery
-              </h2>
-              <span
-                className={`text-xs font-semibold ${
-                  emailCapabilities.anyConfigured ? 'text-[#21A67A]' : 'text-[#64748B]'
-                }`}
-              >
-                {emailCapabilities.anyConfigured ? providerSummary : 'Using Browser Gmail / In-App Digest'}
-              </span>
-            </div>
-            <p className="text-xs leading-relaxed text-[#64748B]">
-              {emailCapabilities.anyConfigured
-                ? `Scheduled daily briefings send automatically from ${emailCapabilities.fromAddress} even when nobody is logged in.`
-                : 'Add RESEND_API_KEY, SENDGRID_API_KEY, or POSTMARK_SERVER_TOKEN in AI Studio Secrets for unattended scheduled email delivery without Gmail sign-in.'}
-            </p>
-          </div>
-
-          {/* Optional Google Workspace Integration Panel */}
-          <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-            <h2 className="font-display text-base font-semibold text-[#182235]">
-              Google Workspace Integration (Optional)
-            </h2>
-            <p className="mt-1 text-xs text-[#64748B]">
-              Connect Google optionally to sync team snapshots to Cloud Sync &amp; Google Sheets or send manually through Gmail.
-            </p>
-            <div className="mt-3 flex flex-wrap items-center justify-between gap-4 text-xs">
-              <div>
-                <div className="text-[#334155]">
-                  {googleUser && accessToken
-                    ? `Connected as ${googleUser.email}`
-                    : 'Not connected — in-app daily collection and Briefing Cards remain active.'}
-                </div>
-                {settings.spreadsheetId && (
-                  <div className="mt-1 flex items-center gap-2 text-[#64748B]">
-                    <span>Spreadsheet ID: {settings.spreadsheetId}</span>
-                    {settings.spreadsheetUrl && (
-                      <a
-                        href={settings.spreadsheetUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex items-center gap-1 font-medium text-[#6558F5] hover:underline"
-                      >
-                        Open Sheet <ExternalLink className="h-3 w-3" />
-                      </a>
-                    )}
-                  </div>
-                )}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                {googleUser && accessToken ? (
-                  <>
-                    <button
-                      type="button"
-                      onClick={handleConfirmSyncSheets}
-                      disabled={saving}
-                      className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 whitespace-nowrap"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      Sync Google Sheet
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onGoogleSignOut}
-                      className="rounded-lg border border-[#E5EAF2] px-3 py-2 text-xs font-medium text-[#64748B] hover:bg-slate-50 whitespace-nowrap"
-                    >
-                      Disconnect Google
-                    </button>
-                  </>
-                ) : (
-                  <GoogleSignInButton onClick={onGoogleSignIn} label="Connect Google" />
-                )}
-              </div>
-            </div>
-          </div>
-
-          {/* Main Schedule & Digest Configuration Form */}
-          <form onSubmit={handleSave} className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5">
             <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="set-ws-name" className="block text-xs font-semibold text-[#182235]">
-                  Workspace Name
-                </label>
+                <label className="block text-xs font-semibold text-[#182235]">Workspace Name</label>
                 <input
-                  id="set-ws-name"
                   type="text"
-                  disabled={!isAdmin}
                   value={workspaceName}
                   onChange={(e) => setWorkspaceName(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none disabled:bg-slate-50"
+                  disabled={!isAdmin}
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm text-[#182235] focus:border-[#6558F5] focus:outline-none disabled:bg-slate-50"
                 />
               </div>
+
               <div>
-                <label htmlFor="set-provider" className="block text-xs font-semibold text-[#182235]">
-                  Preferred Delivery Channel
-                </label>
-                <select
-                  id="set-provider"
+                <label className="block text-xs font-semibold text-[#182235]">Recipient Email</label>
+                <input
+                  type="email"
+                  value={recipientEmail}
+                  onChange={(e) => setRecipientEmail(e.target.value)}
                   disabled={!isAdmin}
-                  value={deliveryProvider}
-                  onChange={(e) => setDeliveryProvider(e.target.value as EmailDeliveryProvider)}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm disabled:bg-slate-50"
+                  placeholder="you@company.com"
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm text-[#182235] focus:border-[#6558F5] focus:outline-none disabled:bg-slate-50"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">Daily Delivery Time</label>
+                <select
+                  value={deliveryHour}
+                  onChange={(e) => setDeliveryHour(Number(e.target.value))}
+                  disabled={!isAdmin}
+                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm text-[#182235] disabled:bg-slate-50"
                 >
-                  <option value="auto">Auto (Server Provider if configured, else Gmail)</option>
-                  <option value="resend" disabled={!emailCapabilities.resendConfigured}>
-                    Resend {emailCapabilities.resendConfigured ? '(Ready)' : '(Key not set)'}
-                  </option>
-                  <option value="sendgrid" disabled={!emailCapabilities.sendgridConfigured}>
-                    SendGrid {emailCapabilities.sendgridConfigured ? '(Ready)' : '(Key not set)'}
-                  </option>
-                  <option value="postmark" disabled={!emailCapabilities.postmarkConfigured}>
-                    Postmark {emailCapabilities.postmarkConfigured ? '(Ready)' : '(Token not set)'}
-                  </option>
-                  <option value="gmail">Gmail (Connected Google Session)</option>
+                  {Array.from({ length: 24 }, (_, h) => (
+                    <option key={h} value={h}>
+                      {String(h).padStart(2, '0')}:00
+                    </option>
+                  ))}
                 </select>
               </div>
-            </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
               <div>
-                <label htmlFor="set-email" className="block text-xs font-semibold text-[#182235]">
-                  Digest Recipient Email
-                </label>
-                <div className="mt-1.5 flex gap-2">
-                  <input
-                    id="set-email"
-                    type="email"
-                    disabled={!isAdmin}
-                    value={recipientEmail}
-                    onChange={(e) => setRecipientEmail(e.target.value)}
-                    placeholder="you@company.com"
-                    className="flex-1 rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none disabled:bg-slate-50"
-                  />
-                  {(canSendViaServer || accessToken) && (
-                    <button
-                      type="button"
-                      onClick={handleConfirmTestEmail}
-                      className="inline-flex items-center gap-1 rounded-lg border border-[#E5EAF2] px-3 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 whitespace-nowrap"
-                    >
-                      <Mail className="h-3.5 w-3.5" />
-                      Test Email
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label htmlFor="set-tz" className="block text-xs font-semibold text-[#182235]">
-                    Time Zone
-                  </label>
-                  <select
-                    id="set-tz"
-                    disabled={!isAdmin}
-                    value={timezone}
-                    onChange={(e) => setTimezone(e.target.value)}
-                    className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm disabled:bg-slate-50"
-                  >
-                    {TIMEZONES.map((tz) => (
-                      <option key={tz} value={tz}>
-                        {tz}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label htmlFor="set-hour" className="block text-xs font-semibold text-[#182235]">
-                    Daily Hour
-                  </label>
-                  <select
-                    id="set-hour"
-                    disabled={!isAdmin}
-                    value={deliveryHour}
-                    onChange={(e) => setDeliveryHour(Number(e.target.value))}
-                    className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm disabled:bg-slate-50"
-                  >
-                    {Array.from({ length: 24 }, (_, h) => (
-                      <option key={h} value={h}>
-                        {String(h).padStart(2, '0')}:00
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-4">
-              <div>
-                <label htmlFor="set-lookback" className="block text-xs font-semibold text-[#182235]">
-                  Lookback (hours)
-                </label>
-                <input
-                  id="set-lookback"
-                  type="number"
-                  min={6}
-                  max={168}
-                  disabled={!isAdmin}
-                  value={lookbackHours}
-                  onChange={(e) => setLookbackHours(Number(e.target.value) || 24)}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label htmlFor="set-max" className="block text-xs font-semibold text-[#182235]">
-                  Max Digest Articles
-                </label>
-                <input
-                  id="set-max"
-                  type="number"
-                  min={5}
-                  max={100}
-                  disabled={!isAdmin}
-                  value={maxArticles}
-                  onChange={(e) => setMaxArticles(Number(e.target.value) || 30)}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label htmlFor="set-nonews" className="block text-xs font-semibold text-[#182235]">
-                  No-News Behavior
-                </label>
+                <label className="block text-xs font-semibold text-[#182235]">Timezone</label>
                 <select
-                  id="set-nonews"
+                  value={timezone}
+                  onChange={(e) => setTimezone(e.target.value)}
                   disabled={!isAdmin}
-                  value={noNewsBehavior}
-                  onChange={(e) => setNoNewsBehavior(e.target.value as NoNewsBehavior)}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm disabled:bg-slate-50"
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm text-[#182235] disabled:bg-slate-50"
                 >
-                  <option value="short_notice">Send Short Notice</option>
-                  <option value="skip">Skip Empty Digest</option>
+                  {timezoneList.map((tz) => (
+                    <option key={tz} value={tz}>
+                      {tz}
+                    </option>
+                  ))}
                 </select>
-              </div>
-              <div>
-                <label htmlFor="set-retention" className="block text-xs font-semibold text-[#182235]">
-                  Retention (days)
-                </label>
-                <input
-                  id="set-retention"
-                  type="number"
-                  min={7}
-                  max={365}
-                  disabled={!isAdmin}
-                  value={retentionDays}
-                  onChange={(e) => setRetentionDays(Number(e.target.value) || 90)}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
-                />
               </div>
             </div>
 
             <div>
-              <div className="text-xs font-semibold text-[#182235]">Regional Editions</div>
+              <div className="text-xs font-semibold text-[#182235]">Interests &amp; Briefing Topics</div>
+              <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+                {BRIEFING_TOPICS.map((topic) => {
+                  const active = enabledCategories.includes(topic.category);
+                  return (
+                    <button
+                      key={topic.id}
+                      type="button"
+                      disabled={!isAdmin}
+                      onClick={() => toggleCategory(topic.category)}
+                      className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors disabled:opacity-60 ${
+                        active
+                          ? 'border-[#6558F5] bg-[#F5F4FF] text-[#182235]'
+                          : 'border-[#E5EAF2] bg-white text-[#64748B] hover:bg-slate-50'
+                      }`}
+                    >
+                      <span
+                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                          active
+                            ? 'border-[#6558F5] bg-[#6558F5] text-white'
+                            : 'border-[#CBD5E1] bg-white'
+                        }`}
+                      >
+                        {active && <Check className="h-3 w-3" />}
+                      </span>
+                      <span>{topic.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {isAdmin && (
+              <div className="flex items-center justify-end border-t border-[#E5EAF2] pt-4">
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  {saving ? 'Saving…' : 'Save Briefing Preferences'}
+                </button>
+              </div>
+            )}
+          </form>
+
+          {/* Account Password */}
+          <form
+            onSubmit={handlePasswordSubmit}
+            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-4"
+          >
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#182235]">
+                Account Password
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                {user.hasPassword
+                  ? 'Update the password used with your Email ID to sign in.'
+                  : 'Create a password so you can sign in with Email ID and Password.'}
+              </p>
+            </div>
+            <div className="grid gap-4 sm:grid-cols-3">
+              {user.hasPassword && (
+                <div>
+                  <label className="block text-xs font-semibold text-[#182235]">
+                    Current Password
+                  </label>
+                  <input
+                    type="password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
+                  />
+                </div>
+              )}
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">New Password</label>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="Min. 8 characters"
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">
+                  Confirm New Password
+                </label>
+                <input
+                  type="password"
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
+                />
+              </div>
+            </div>
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingPassword}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] bg-white px-4 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 disabled:opacity-50"
+              >
+                <KeyRound className="h-3.5 w-3.5" />
+                {savingPassword
+                  ? 'Updating…'
+                  : user.hasPassword
+                    ? 'Update Password'
+                    : 'Set Password'}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* GROUP 2: INTEGRATIONS */}
+      {activeTab === 'integrations' && (
+        <div className="space-y-6">
+          <div className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-4">
+            <div className="flex flex-wrap items-start justify-between gap-4">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#182235]">
+                  Google Workspace &amp; Spreadsheet Sync (Optional)
+                </h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Connect Google only if you want to sync archived articles into Google Sheets or send briefings via Gmail.
+                </p>
+              </div>
+              {googleUser && (
+                <button
+                  type="button"
+                  onClick={onGoogleSignOut}
+                  className="rounded-lg border border-[#E5EAF2] px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-slate-50"
+                >
+                  Disconnect ({googleUser.email})
+                </button>
+              )}
+            </div>
+
+            {!googleUser ? (
+              <div className="max-w-xs">
+                <GoogleSignInButton onClick={onGoogleSignIn} label="Connect Google Workspace" />
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center gap-3 rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4">
+                <button
+                  type="button"
+                  onClick={handleSyncSheet}
+                  disabled={saving}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {settings.spreadsheetId ? 'Sync Google Sheet' : 'Create Google Sheet'}
+                </button>
+                {settings.spreadsheetUrl && (
+                  <a
+                    href={settings.spreadsheetUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="inline-flex items-center gap-1 text-xs font-semibold text-[#6558F5] hover:underline"
+                  >
+                    Open Linked Spreadsheet
+                    <ExternalLink className="h-3.5 w-3.5" />
+                  </a>
+                )}
+              </div>
+            )}
+          </div>
+
+          <form
+            onSubmit={handleSave}
+            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-4"
+          >
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#182235]">
+                Email Delivery Provider (Optional)
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                Choose how scheduled daily emails are dispatched. Server providers send unattended even when your browser is closed.
+              </p>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">Preferred Provider</label>
+                <select
+                  value={deliveryProvider}
+                  onChange={(e) => setDeliveryProvider(e.target.value as EmailDeliveryProvider)}
+                  disabled={!isAdmin}
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm text-[#182235] disabled:bg-slate-50"
+                >
+                  <option value="auto">Automatic (Resend / SendGrid / Postmark)</option>
+                  <option value="resend">Resend</option>
+                  <option value="sendgrid">SendGrid</option>
+                  <option value="postmark">Postmark</option>
+                  <option value="gmail">Gmail (Browser OAuth)</option>
+                </select>
+              </div>
+              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3 text-xs text-[#475569]">
+                <div className="font-semibold text-[#182235]">Provider Availability</div>
+                <div className="mt-1 space-y-0.5">
+                  <div>Resend: {emailCapabilities.resendConfigured ? 'Configured' : 'Not set'}</div>
+                  <div>SendGrid: {emailCapabilities.sendgridConfigured ? 'Configured' : 'Not set'}</div>
+                  <div>Postmark: {emailCapabilities.postmarkConfigured ? 'Configured' : 'Not set'}</div>
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5EAF2] pt-4">
+              <button
+                type="button"
+                onClick={handleSendTestEmail}
+                disabled={saving}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3.5 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 disabled:opacity-50"
+              >
+                <Mail className="h-3.5 w-3.5" />
+                Send Test Email
+              </button>
+              {isAdmin && (
+                <button
+                  type="submit"
+                  disabled={saving}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                >
+                  <Save className="h-3.5 w-3.5" />
+                  Save Provider
+                </button>
+              )}
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* GROUP 3: ADVANCED */}
+      {activeTab === 'advanced' && (
+        <div className="space-y-6">
+          <form
+            onSubmit={handleSave}
+            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#182235]">
+                  Collection, Retention &amp; Regions
+                </h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Fine-tune lookback windows, digest limits, retention, and regional coverage. Manage feeds and rules from Source Library and Categories &amp; Rules.
+                </p>
+              </div>
+              {onReplayTour && (
+                <button
+                  type="button"
+                  onClick={onReplayTour}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3 py-1.5 text-xs font-semibold text-[#334155] hover:bg-slate-50"
+                >
+                  <Compass className="h-3.5 w-3.5" />
+                  Replay Tour
+                </button>
+              )}
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">Lookback (Hours)</label>
+                <input
+                  type="number"
+                  min={6}
+                  max={168}
+                  value={lookbackHours}
+                  onChange={(e) => setLookbackHours(Number(e.target.value))}
+                  disabled={!isAdmin}
+                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">Max Articles / Digest</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={100}
+                  value={maxArticles}
+                  onChange={(e) => setMaxArticles(Number(e.target.value))}
+                  disabled={!isAdmin}
+                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">Retention (Days)</label>
+                <input
+                  type="number"
+                  min={7}
+                  max={365}
+                  value={retentionDays}
+                  onChange={(e) => setRetentionDays(Number(e.target.value))}
+                  disabled={!isAdmin}
+                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-semibold text-[#182235]">If No New Stories</label>
+                <select
+                  value={noNewsBehavior}
+                  onChange={(e) => setNoNewsBehavior(e.target.value as NoNewsBehavior)}
+                  disabled={!isAdmin}
+                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm disabled:bg-slate-50"
+                >
+                  <option value="skip">Skip sending email</option>
+                  <option value="short_notice">Send short notice</option>
+                </select>
+              </div>
+            </div>
+
+            <div>
+              <div className="text-xs font-semibold text-[#182235]">Regions</div>
               <div className="mt-2 flex flex-wrap gap-2">
                 {REGIONS.map((r) => {
                   const selected = regions.includes(r.code);
@@ -1016,16 +890,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       key={r.code}
                       type="button"
                       disabled={!isAdmin}
-                      onClick={() =>
-                        setRegions((prev) =>
-                          selected ? prev.filter((x) => x !== r.code) : [...prev, r.code]
-                        )
-                      }
-                      className={`rounded-lg border px-3 py-1.5 text-xs font-medium whitespace-nowrap ${
+                      onClick={() => toggleRegion(r.code)}
+                      className={`rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${
                         selected
-                          ? 'border-[#6558F5] bg-[#6558F5] text-white'
-                          : 'border-[#E5EAF2] bg-white text-[#334155]'
-                      } disabled:opacity-70`}
+                          ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
+                          : 'border-[#E5EAF2] bg-white text-[#64748B] hover:bg-slate-50'
+                      }`}
                     >
                       {r.label}
                     </button>
@@ -1034,22 +904,163 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
 
-            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#E5EAF2] pt-4">
-              <div className="text-xs text-[#64748B]">
-                Manage active intelligence categories and keyword weights under <strong>Categories &amp; Rules</strong>.
-              </div>
-              {isAdmin && (
+            {isAdmin && (
+              <div className="flex justify-end border-t border-[#E5EAF2] pt-4">
                 <button
                   type="submit"
                   disabled={saving}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#6558F5] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#5446E6] whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
                 >
-                  <Save className="h-4 w-4" />
-                  {saving ? 'Saving…' : 'Save Settings'}
+                  <Save className="h-3.5 w-3.5" />
+                  Save Advanced Settings
                 </button>
-              )}
-            </div>
+              </div>
+            )}
           </form>
+
+          {/* Team & Roles */}
+          <div className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#182235]">
+                Team &amp; Roles
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                Admins manage settings and team access. Editors curate sources and briefings. Viewers read archived stories.
+              </p>
+            </div>
+
+            {isAdmin && (
+              <form
+                onSubmit={handleInviteMember}
+                className="grid gap-3 rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 sm:grid-cols-4"
+              >
+                <input
+                  type="text"
+                  placeholder="Full name (optional)"
+                  value={inviteName}
+                  onChange={(e) => setInviteName(e.target.value)}
+                  className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-xs"
+                />
+                <input
+                  type="email"
+                  required
+                  placeholder="colleague@company.com"
+                  value={inviteEmail}
+                  onChange={(e) => setInviteEmail(e.target.value)}
+                  className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-xs"
+                />
+                <select
+                  value={inviteRole}
+                  onChange={(e) => setInviteRole(e.target.value as WorkspaceRole)}
+                  className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-xs"
+                >
+                  <option value="editor">Editor</option>
+                  <option value="viewer">Viewer</option>
+                  <option value="admin">Admin</option>
+                </select>
+                <button
+                  type="submit"
+                  disabled={teamBusy}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#6558F5] px-3 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                >
+                  <UserPlus className="h-3.5 w-3.5" />
+                  Invite
+                </button>
+              </form>
+            )}
+
+            {issuedResetInfo && (
+              <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-indigo-200 bg-indigo-50 p-3 text-xs text-[#182235]">
+                <div>
+                  Temporary reset code for <strong>{issuedResetInfo.email}</strong> (expires in{' '}
+                  {issuedResetInfo.expiresInMinutes}m):{' '}
+                  <code className="font-mono-tabular font-semibold">
+                    {issuedResetInfo.resetToken}
+                  </code>
+                </div>
+                <button
+                  type="button"
+                  onClick={copyResetToken}
+                  className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-white px-2.5 py-1 text-xs font-semibold text-[#6558F5]"
+                >
+                  <Copy className="h-3 w-3" />
+                  Copy
+                </button>
+              </div>
+            )}
+
+            {loadingMembers ? (
+              <div className="py-4 text-xs text-[#64748B]">Loading workspace members…</div>
+            ) : (
+              <div className="divide-y divide-[#E5EAF2] rounded-lg border border-[#E5EAF2]">
+                {members.map((m) => (
+                  <div
+                    key={m.userId || m.email}
+                    className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 text-xs"
+                  >
+                    <div>
+                      <div className="font-semibold text-[#182235]">{m.name || m.email}</div>
+                      <div className="text-[#64748B]">
+                        {m.email} · {m.hasPassword ? 'Registered' : 'Pending / Google'}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {isAdmin ? (
+                        <>
+                          <select
+                            value={m.role}
+                            disabled={teamBusy}
+                            onChange={(e) =>
+                              handleChangeRole(m.userId || m.email, e.target.value as WorkspaceRole)
+                            }
+                            className="rounded-md border border-[#E5EAF2] bg-white px-2.5 py-1 text-xs font-medium"
+                          >
+                            <option value="admin">Admin</option>
+                            <option value="editor">Editor</option>
+                            <option value="viewer">Viewer</option>
+                          </select>
+                          {m.hasPassword && (
+                            <button
+                              type="button"
+                              onClick={() => handleIssueResetToken(m.userId || m.email)}
+                              disabled={teamBusy}
+                              className="rounded-md border border-[#E5EAF2] px-2.5 py-1 text-xs font-medium text-[#334155] hover:bg-slate-50"
+                            >
+                              Reset Code
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveMember(m.userId || m.email)}
+                            disabled={teamBusy}
+                            aria-label="Remove member"
+                            className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-[#DC5555]"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </>
+                      ) : (
+                        <span className="font-semibold uppercase text-[#64748B]">{m.role}</span>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {/* Execution Logs */}
+          <div className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-4">
+            <div>
+              <h2 className="font-display text-base font-semibold text-[#182235]">
+                Execution Logs
+              </h2>
+              <p className="mt-0.5 text-xs text-[#64748B]">
+                History of manual and scheduled collection runs.
+              </p>
+            </div>
+            <ExecutionLogs logs={logs} />
+          </div>
         </div>
       )}
 
@@ -1059,7 +1070,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
           title={confirmModal.title}
           description={confirmModal.description}
           affectedDetails={confirmModal.details}
-          loading={saving}
+          confirmLabel="Confirm"
           onConfirm={confirmModal.onConfirm}
           onCancel={() => setConfirmModal(null)}
         />

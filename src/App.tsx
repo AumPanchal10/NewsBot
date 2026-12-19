@@ -487,8 +487,12 @@ export default function App() {
                 archive={state.archive}
                 logs={state.logs}
                 weeklyInsights={state.weeklyInsights}
+                weeklyBriefings={state.weeklyBriefings || []}
+                canGenerateBriefing={(state.role || 'admin') !== 'viewer'}
                 isCollecting={isCollecting}
                 onRunCollection={handleRunCollection}
+                onRefresh={refreshState}
+                onNotify={notify}
               />
             )}
 

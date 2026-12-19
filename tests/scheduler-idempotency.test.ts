@@ -7,8 +7,17 @@ import {
   buildDeliveryIdempotencyKey,
   claimScheduledDelivery,
   isWithinScheduleWindow,
+  renewScheduledDeliveryLease,
 } from '../src/server/scheduler.ts';
-import { mutateDatabase, resetStorageCacheForTesting } from '../src/server/storage.ts';
+import {
+  acquireCollectionLease,
+  checkDurableRateLimit,
+  isCollectionLeaseOwner,
+  loadDatabase,
+  mutateDatabase,
+  renewCollectionLease,
+  resetStorageCacheForTesting,
+} from '../src/server/storage.ts';
 
 describe('Durable idempotent scheduled delivery', () => {
   let tmpDir: string;
@@ -100,5 +109,33 @@ describe('Durable idempotent scheduled delivery', () => {
     assert.equal(isWithinScheduleWindow(8 * 60, 8 * 60), true); // Exact minute
     assert.equal(isWithinScheduleWindow(10 * 60 + 30, 8 * 60), true); // 2.5h late catch-up
     assert.equal(isWithinScheduleWindow(15 * 60, 8 * 60), false); // Outside 6h catch-up window
+  });
+
+  it('renews delivery and collection leases only for the current owner', async () => {
+    const baseMs = Date.parse('2026-12-19T08:00:00Z');
+    const claim = await claimScheduledDelivery('ws-lease', '2026-12-19', baseMs, 'owner-a', 5_000);
+    assert.equal(claim.claimed, true);
+
+    const key = claim.record!.idempotencyKey;
+    assert.equal(await renewScheduledDeliveryLease(key, 'owner-b', 10_000, baseMs + 1000), false);
+    assert.equal(await renewScheduledDeliveryLease(key, 'owner-a', 10_000, baseMs + 1000), true);
+
+    const acquired = await acquireCollectionLease('ws-lease', 5_000);
+    assert.equal(acquired, true);
+    assert.equal(await renewCollectionLease('ws-lease', 10_000, 'wrong-owner'), false);
+    assert.equal(await renewCollectionLease('ws-lease', 10_000), true);
+    const db = await loadDatabase();
+    assert.equal(isCollectionLeaseOwner(db, 'ws-lease'), true);
+    assert.equal(isCollectionLeaseOwner(db, 'ws-lease', 'wrong-owner'), false);
+  });
+
+  it('enforces durable rate limiting across cache resets', async () => {
+    const baseMs = Date.now();
+    assert.equal(await checkDurableRateLimit('forgot:1.2.3.4:a@b.com', 2, 60_000, baseMs), true);
+    assert.equal(await checkDurableRateLimit('forgot:1.2.3.4:a@b.com', 2, 60_000, baseMs + 100), true);
+    resetStorageCacheForTesting();
+    assert.equal(await checkDurableRateLimit('forgot:1.2.3.4:a@b.com', 2, 60_000, baseMs + 200), false);
+    // Allowed again after window expires
+    assert.equal(await checkDurableRateLimit('forgot:1.2.3.4:a@b.com', 2, 60_000, baseMs + 61_000), true);
   });
 });

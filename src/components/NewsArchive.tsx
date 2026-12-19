@@ -1,7 +1,9 @@
 import React, { useMemo, useState } from 'react';
-import { Bookmark, Search, Trash2 } from 'lucide-react';
+import { Bookmark, Loader2, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
+import { computeIndustryRelevance } from '../shared/industryRelevance';
 import type {
+  ArticleAiAnalysis,
   ArticleRecord,
   PrimaryCategory,
   PriorityLevel,
@@ -43,6 +45,10 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
 
   const [tab, setTab] = useState<'archive' | 'insights'>('archive');
   const [recatId, setRecatId] = useState<string | null>(null);
+  const [expandedAiId, setExpandedAiId] = useState<string | null>(null);
+  const [aiCache, setAiCache] = useState<Record<string, ArticleAiAnalysis>>({});
+  const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
+  const [aiErrors, setAiErrors] = useState<Record<string, string>>({});
 
   const uniquePublishers = useMemo(() => {
     return [...new Set(archive.map((a) => a.publisher))].sort();
@@ -115,6 +121,40 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
       onNotify(`Recategorized article to ${nextCat}.`, 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to recategorize.', 'error');
+    }
+  };
+
+  const handleToggleWhyItMatters = async (article: ArticleRecord, force = false) => {
+    const id = article.articleId;
+    if (!force && expandedAiId === id) {
+      setExpandedAiId(null);
+      return;
+    }
+    setExpandedAiId(id);
+
+    const existing = aiCache[id] || article.aiAnalysis;
+    if (existing && !force) {
+      return;
+    }
+
+    setAiLoadingId(id);
+    setAiErrors((prev) => {
+      const next = { ...prev };
+      delete next[id];
+      return next;
+    });
+    try {
+      const res = await api.analyzeArticle(id, force);
+      setAiCache((prev) => ({ ...prev, [id]: res.aiAnalysis }));
+      if (!res.cached) {
+        await onRefresh();
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to generate article analysis.';
+      setAiErrors((prev) => ({ ...prev, [id]: message }));
+      onNotify(message, 'error');
+    } finally {
+      setAiLoadingId(null);
     }
   };
 
@@ -268,6 +308,12 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
             <div className="divide-y divide-[#E5EAF2] rounded-xl border border-[#E5EAF2] bg-white">
               {pagedArticles.map((article) => {
                 const isSaved = bookmarkedIds.has(article.articleId);
+                const relevance = computeIndustryRelevance(article);
+                const analysis = aiCache[article.articleId] || article.aiAnalysis;
+                const isAiOpen = expandedAiId === article.articleId;
+                const isAiLoading = aiLoadingId === article.articleId;
+                const aiError = aiErrors[article.articleId];
+
                 return (
                   <div key={article.articleId} className="p-5">
                     <div className="flex flex-wrap items-start justify-between gap-4">
@@ -288,11 +334,16 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                           <span className="font-medium text-[#6558F5]">{article.priority}</span>
                           <span aria-hidden="true">·</span>
                           <span
-                            className={`font-mono-tabular ${
-                              article.mediaRelevanceScore >= 50 ? 'font-semibold text-[#E11D48]' : ''
+                            title={relevance.note}
+                            className={`font-semibold ${
+                              relevance.level === 'High'
+                                ? 'text-[#E11D48]'
+                                : relevance.level === 'Medium'
+                                  ? 'text-[#6558F5]'
+                                  : 'text-[#64748B]'
                             }`}
                           >
-                            Media {article.mediaRelevanceScore}/100
+                            {relevance.label}
                           </span>
                           <span aria-hidden="true">·</span>
                           <span className="font-mono-tabular">
@@ -302,7 +353,19 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                         </div>
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
+                      <div className="flex shrink-0 flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleToggleWhyItMatters(article)}
+                          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap ${
+                            isAiOpen || analysis
+                              ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
+                              : 'border-[#E5EAF2] bg-white text-[#334155] hover:bg-slate-50'
+                          }`}
+                        >
+                          <Sparkles className="h-3.5 w-3.5" />
+                          {isAiOpen ? 'Hide Insight' : 'Why It Matters'}
+                        </button>
                         <button
                           type="button"
                           onClick={() => handleBookmarkInsight(article)}
@@ -358,6 +421,112 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                             </a>
                           </React.Fragment>
                         ))}
+                      </div>
+                    )}
+
+                    {isAiOpen && (
+                      <div className="mt-4 rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-4">
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF2] pb-2.5">
+                          <div className="text-xs font-semibold text-[#182235]">
+                            Why It Matters &amp; Industry Impact
+                            <span className="ml-2 font-normal text-[#64748B]">
+                              Industry Relevance: {relevance.label}
+                            </span>
+                          </div>
+                          {analysis && !isAiLoading && (
+                            <button
+                              type="button"
+                              onClick={() => handleToggleWhyItMatters(article, true)}
+                              className="inline-flex items-center gap-1 text-[11px] font-medium text-[#64748B] hover:text-[#182235]"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              Refresh
+                            </button>
+                          )}
+                        </div>
+
+                        {isAiLoading && (
+                          <div className="flex items-center gap-2 py-3 text-xs text-[#64748B]">
+                            <Loader2 className="h-4 w-4 animate-spin text-[#6558F5]" />
+                            Analyzing this story and its studio/streaming implications…
+                          </div>
+                        )}
+
+                        {!isAiLoading && aiError && (
+                          <div className="rounded-md border border-[#DC5555]/30 bg-red-50 px-3 py-2.5 text-xs text-[#991B1B]">
+                            {aiError}
+                          </div>
+                        )}
+
+                        {!isAiLoading && analysis && (
+                          <div className="space-y-4 text-xs">
+                            <div className="grid gap-3 sm:grid-cols-2">
+                              <div>
+                                <div className="font-semibold text-[#182235]">What happened?</div>
+                                <p className="mt-0.5 leading-relaxed text-[#475569]">
+                                  {analysis.whyItMatters.whatHappened}
+                                </p>
+                              </div>
+                              <div>
+                                <div className="font-semibold text-[#182235]">Why does it matter?</div>
+                                <p className="mt-0.5 leading-relaxed text-[#475569]">
+                                  {analysis.whyItMatters.whyItMatters}
+                                </p>
+                              </div>
+                              <div>
+                                <div className="font-semibold text-[#182235]">Who is affected?</div>
+                                <p className="mt-0.5 leading-relaxed text-[#475569]">
+                                  {analysis.whyItMatters.whoIsAffected}
+                                </p>
+                              </div>
+                              <div>
+                                <div className="font-semibold text-[#182235]">What could happen next?</div>
+                                <p className="mt-0.5 leading-relaxed text-[#475569]">
+                                  {analysis.whyItMatters.whatCouldHappenNext}
+                                </p>
+                              </div>
+                            </div>
+
+                            <div className="border-t border-[#E5EAF2] pt-3 space-y-3">
+                              <div className="text-[#334155]">
+                                <span className="font-semibold text-[#182235]">Business areas: </span>
+                                {analysis.industryImpact.affectedAreas.join(' · ')}
+                              </div>
+
+                              <div className="grid gap-3 sm:grid-cols-3">
+                                <div>
+                                  <div className="font-semibold text-[#21A67A]">Opportunities</div>
+                                  <ul className="mt-1 list-disc space-y-1 pl-4 text-[#475569]">
+                                    {analysis.industryImpact.opportunities.map((item, idx) => (
+                                      <li key={idx}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                                <div>
+                                  <div className="font-semibold text-[#DC5555]">Risks</div>
+                                  <ul className="mt-1 list-disc space-y-1 pl-4 text-[#475569]">
+                                    {analysis.industryImpact.risks.map((item, idx) => (
+                                      <li key={idx}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                                <div>
+                                  <div className="font-semibold text-[#182235]">Practical applications</div>
+                                  <ul className="mt-1 list-disc space-y-1 pl-4 text-[#475569]">
+                                    {analysis.industryImpact.practicalApplications.map((item, idx) => (
+                                      <li key={idx}>{item}</li>
+                                    ))}
+                                  </ul>
+                                </div>
+                              </div>
+
+                              <div className="rounded-md border border-[#E5EAF2] bg-white px-3 py-2 text-[#475569]">
+                                <span className="font-semibold text-[#182235]">Studio &amp; streaming relevance: </span>
+                                {analysis.industryImpact.studioStreamingNote}
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
 

@@ -3,14 +3,17 @@ import { createArticleId, canonicalizeUrl, deduplicateArticles } from './dedupli
 import { fetchAndParseSource } from './feedEngine.ts';
 import {
   acquireCollectionLease,
+  isCollectionLeaseOwner,
   loadDatabase,
   mutateDatabase,
   releaseCollectionLease,
+  renewCollectionLease,
   type WorkspaceRecord,
 } from './storage.ts';
 import type { ArticleRecord, ExecutionLog, HealthCheckReport } from '../shared/types.ts';
 
 const activeWorkspaceLocks = new Set<string>();
+const COLLECTION_HEARTBEAT_MS = 60 * 1000;
 
 export function isCollectionLocked(workspaceId = 'ws-default'): boolean {
   return activeWorkspaceLocks.has(workspaceId);
@@ -50,6 +53,15 @@ export async function runCollectionPipeline(
   const startMs = Date.now();
   const executionStart = new Date(startMs).toISOString();
   const executionId = `EXE-${startMs.toString(36).toUpperCase()}`;
+  let leaseLost = false;
+  const heartbeatTimer = setInterval(() => {
+    renewCollectionLease(lockKey)
+      .then((renewed) => {
+        if (!renewed) leaseLost = true;
+      })
+      .catch(() => undefined);
+  }, COLLECTION_HEARTBEAT_MS);
+  heartbeatTimer.unref?.();
 
   try {
     const db = await loadDatabase();
@@ -141,6 +153,9 @@ export async function runCollectionPipeline(
           : 'Success';
 
     const resultPayload = await mutateDatabase((txDb) => {
+      if (leaseLost || !isCollectionLeaseOwner(txDb, lockKey)) {
+        throw new Error('Collection lease was lost before finalizing run.');
+      }
       const targetWs = getWorkspaceOrThrow(txDb.workspaces, lockKey);
       for (const src of targetWs.sources) {
         const updated = sourceUpdates.get(src.sourceId);
@@ -189,6 +204,7 @@ export async function runCollectionPipeline(
 
     return resultPayload;
   } finally {
+    clearInterval(heartbeatTimer);
     activeWorkspaceLocks.delete(lockKey);
     await releaseCollectionLease(lockKey).catch(() => undefined);
   }

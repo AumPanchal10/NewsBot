@@ -4,6 +4,12 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createServer as createViteServer } from 'vite';
+import {
+  AiInsightError,
+  analyzeArticleWithGemini,
+  generateWeeklyBriefingWithGemini,
+  isGeminiConfigured,
+} from './src/server/aiInsights.ts';
 import { buildDailyDigest } from './src/server/digestBuilder.ts';
 import { getServerEmailCapabilities, sendEmailViaServerProvider } from './src/server/emailDelivery.ts';
 import { validateFeedEndpoint } from './src/server/feedEngine.ts';
@@ -29,13 +35,14 @@ import {
 } from './src/server/sessionAuth.ts';
 import {
   buildWorkspaceMemberViews,
+  checkDurableRateLimit,
   createWorkspaceRecord,
   findUserByEmail,
   findUserById,
   getUserWorkspaceSummaries,
   linkUserMembershipAndEnsureWorkspace,
   loadDatabase,
-  persistDatabase,
+  mutateDatabase,
   resolveWorkspaceForSession,
   type AuthAccountRecord,
   type PersistentDatabase,
@@ -55,30 +62,18 @@ interface AuthedRequest extends express.Request {
   workspaceUser?: WorkspaceUser;
 }
 
-const rateBuckets = new Map<string, { count: number; resetAt: number }>();
-
-function checkRateLimit(key: string, maxRequests: number, windowMs: number): boolean {
-  const now = Date.now();
-  if (rateBuckets.size > 5000) {
-    for (const [k, v] of rateBuckets) {
-      if (v.resetAt < now) rateBuckets.delete(k);
-    }
-  }
-  const bucket = rateBuckets.get(key);
-  if (!bucket || bucket.resetAt < now) {
-    rateBuckets.set(key, { count: 1, resetAt: now + windowMs });
-    return true;
-  }
-  if (bucket.count >= maxRequests) return false;
-  bucket.count += 1;
-  return true;
+async function checkRateLimit(key: string, maxRequests: number, windowMs: number): Promise<boolean> {
+  return checkDurableRateLimit(key, maxRequests, windowMs);
 }
 
-function checkForgotRateLimit(key: string): boolean {
+async function checkForgotRateLimit(key: string): Promise<boolean> {
   return checkRateLimit(`forgot:${key}`, 5, 15 * 60 * 1000);
 }
 
-function getSafeBaseUrl(req: express.Request): string {
+function getSafeBaseUrl(
+  req: express.Request,
+  options: { strictProduction?: boolean } = {}
+): string {
   const configured = process.env.APP_URL?.trim();
   if (configured) {
     try {
@@ -87,8 +82,15 @@ function getSafeBaseUrl(req: express.Request): string {
         return parsed.origin;
       }
     } catch {
-      // ignore invalid APP_URL
+      // fall through
     }
+    if (options.strictProduction && process.env.NODE_ENV === 'production') {
+      throw new Error('APP_URL must be configured as a valid HTTP/HTTPS origin in production.');
+    }
+  } else if (options.strictProduction && process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'APP_URL is required in production before generating password-reset links.'
+    );
   }
   const rawHost = String(req.get('host') || 'localhost:3000').trim();
   const safeHost = /^[a-zA-Z0-9.-]+(:\d{1,5})?$/.test(rawHost) ? rawHost : 'localhost:3000';
@@ -185,6 +187,12 @@ async function startServer() {
   assertSessionSecurityConfig();
   const app = express();
   app.disable('x-powered-by');
+  if (process.env.TRUST_PROXY_HOPS !== undefined) {
+    const parsedHops = Number(process.env.TRUST_PROXY_HOPS);
+    app.set('trust proxy', Number.isFinite(parsedHops) && parsedHops >= 0 ? parsedHops : false);
+  } else if (process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+  }
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -244,7 +252,7 @@ async function startServer() {
   // Email ID + Password account registration (multi-user enabled)
   app.post('/api/auth/register', async (req, res) => {
     try {
-      if (!checkRateLimit(`register:${req.ip || 'local'}`, 10, 15 * 60 * 1000)) {
+      if (!(await checkRateLimit(`register:${req.ip || 'local'}`, 10, 15 * 60 * 1000))) {
         return res.status(429).json({ error: 'Too many registration attempts. Please try again shortly.' });
       }
       const rawName = sanitizePlainText(String(req.body?.name || ''), 80);
@@ -261,45 +269,54 @@ async function startServer() {
         return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
       }
 
-      const db = await loadDatabase();
-      let account = findUserByEmail(db, rawEmail);
+      const passwordHash = hashPassword(password);
+      const outcome = await mutateDatabase((db) => {
+        let account = findUserByEmail(db, rawEmail);
+        if (account?.passwordHash) {
+          return { conflict: true as const };
+        }
 
-      if (account?.passwordHash) {
+        if (account) {
+          account.name = rawName || account.name;
+          account.passwordHash = passwordHash;
+        } else {
+          account = {
+            userId: `usr-${crypto.randomBytes(5).toString('hex')}`,
+            name: rawName,
+            email: rawEmail,
+            passwordHash,
+            googleLinked: false,
+            sessionEpoch: 0,
+            createdAt: new Date().toISOString(),
+          };
+          db.users.push(account);
+        }
+
+        const activeWs = linkUserMembershipAndEnsureWorkspace(db, account);
+        const member = activeWs.members.find(
+          (m) => m.userId === account!.userId || m.email.toLowerCase() === rawEmail
+        );
+        const role: WorkspaceRole = member?.role || 'admin';
+        const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role);
+        return {
+          conflict: false as const,
+          userPayload,
+          sessionEpoch: account.sessionEpoch || 0,
+          settings: { ...activeWs.settings },
+        };
+      });
+
+      if (outcome.conflict) {
         return res.status(409).json({
           error: 'An account with this Email ID is already registered. Please sign in or reset your password.',
         });
       }
 
-      if (account) {
-        account.name = rawName || account.name;
-        account.passwordHash = hashPassword(password);
-      } else {
-        account = {
-          userId: `usr-${crypto.randomBytes(5).toString('hex')}`,
-          name: rawName,
-          email: rawEmail,
-          passwordHash: hashPassword(password),
-          googleLinked: false,
-          sessionEpoch: 0,
-          createdAt: new Date().toISOString(),
-        };
-        db.users.push(account);
-      }
-
-      const activeWs = linkUserMembershipAndEnsureWorkspace(db, account);
-      const member = activeWs.members.find(
-        (m) => m.userId === account!.userId || m.email.toLowerCase() === rawEmail
-      );
-      const role: WorkspaceRole = member?.role || 'admin';
-      await persistDatabase(db);
-
-      const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role);
-      const sessionToken = createSessionToken(userPayload, account.sessionEpoch || 0);
-
+      const sessionToken = createSessionToken(outcome.userPayload, outcome.sessionEpoch);
       return res.status(201).json({
         sessionToken,
-        user: userPayload,
-        settings: activeWs.settings,
+        user: outcome.userPayload,
+        settings: outcome.settings,
       });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Account registration failed.' });
@@ -312,7 +329,7 @@ async function startServer() {
       const rawEmail = String(req.body?.email || '').trim().toLowerCase();
       const password = String(req.body?.password || '');
 
-      if (!checkRateLimit(`login:${req.ip || 'local'}:${rawEmail}`, 15, 15 * 60 * 1000)) {
+      if (!(await checkRateLimit(`login:${req.ip || 'local'}:${rawEmail}`, 15, 15 * 60 * 1000))) {
         return res.status(429).json({ error: 'Too many sign-in attempts. Please wait 15 minutes.' });
       }
       if (!rawEmail || !isValidEmail(rawEmail)) {
@@ -322,30 +339,34 @@ async function startServer() {
         return res.status(400).json({ error: 'Please enter your password.' });
       }
 
-      const db = await loadDatabase();
-      const account = findUserByEmail(db, rawEmail);
-      if (!account || !account.passwordHash) {
+      const outcome = await mutateDatabase((db) => {
+        const account = findUserByEmail(db, rawEmail);
+        if (!account || !account.passwordHash || !verifyPassword(password, account.passwordHash)) {
+          return { ok: false as const };
+        }
+        const activeWs = linkUserMembershipAndEnsureWorkspace(db, account);
+        const member = activeWs.members.find(
+          (m) => m.userId === account.userId || m.email.toLowerCase() === rawEmail
+        );
+        const role: WorkspaceRole = member?.role || 'admin';
+        const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role);
+        return {
+          ok: true as const,
+          userPayload,
+          sessionEpoch: account.sessionEpoch || 0,
+          settings: { ...activeWs.settings },
+        };
+      });
+
+      if (!outcome.ok) {
         return res.status(401).json({ error: 'Invalid email ID or password.' });
       }
 
-      if (!verifyPassword(password, account.passwordHash)) {
-        return res.status(401).json({ error: 'Invalid email ID or password.' });
-      }
-
-      const activeWs = linkUserMembershipAndEnsureWorkspace(db, account);
-      const member = activeWs.members.find(
-        (m) => m.userId === account.userId || m.email.toLowerCase() === rawEmail
-      );
-      const role: WorkspaceRole = member?.role || 'admin';
-      await persistDatabase(db);
-
-      const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role);
-      const sessionToken = createSessionToken(userPayload, account.sessionEpoch || 0);
-
+      const sessionToken = createSessionToken(outcome.userPayload, outcome.sessionEpoch);
       return res.json({
         sessionToken,
-        user: userPayload,
-        settings: activeWs.settings,
+        user: outcome.userPayload,
+        settings: outcome.settings,
       });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Sign-in failed.' });
@@ -361,17 +382,19 @@ async function startServer() {
       }
 
       const clientKey = `${req.ip || 'local'}:${rawEmail}`;
-      if (!checkForgotRateLimit(clientKey)) {
+      if (!(await checkForgotRateLimit(clientKey))) {
         return res.status(429).json({
           error: 'Too many password reset attempts. Please wait 15 minutes before trying again.',
         });
       }
 
-      const db = await loadDatabase();
-      const account = findUserByEmail(db, rawEmail);
+      // Enforce configured APP_URL in production before mutating reset tokens
+      const appUrl = getSafeBaseUrl(req, { strictProduction: true });
       const emailCaps = getServerEmailCapabilities();
 
-      if (account) {
+      const issued = await mutateDatabase((db) => {
+        const account = findUserByEmail(db, rawEmail);
+        if (!account) return null;
         const { rawToken, tokenHash } = generateResetToken();
         const now = Date.now();
         db.passwordResets = db.passwordResets.filter(
@@ -384,17 +407,17 @@ async function startServer() {
           expiresAt: now + 15 * 60 * 1000,
           createdAt: new Date(now).toISOString(),
         });
-        await persistDatabase(db);
+        return { rawToken };
+      });
 
-        const appUrl = getSafeBaseUrl(req);
-        const resetLink = `${appUrl}/?resetToken=${encodeURIComponent(rawToken)}`;
-
+      if (issued) {
+        const resetLink = `${appUrl}/?resetToken=${encodeURIComponent(issued.rawToken)}`;
         if (emailCaps.anyConfigured) {
           await sendEmailViaServerProvider({
             toEmail: rawEmail,
             subject: 'AI Intelligence Daily — Password Reset Request',
-            textBody: `Use this link within 15 minutes to reset your password: ${resetLink}\n\nReset Code: ${rawToken}`,
-            htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:520px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">Reset your password</h2><p style="color:#334155;font-size:14px;">Click below or paste the reset code in the sign-in screen within 15 minutes.</p><p style="margin:18px 0;"><a href="${escapeHtml(resetLink)}" style="background:#6558F5;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600;">Reset Password</a></p><p style="font-size:12px;color:#64748B;">Reset code: <code>${escapeHtml(rawToken)}</code></p></div></div>`,
+            textBody: `Use this link within 15 minutes to reset your password: ${resetLink}\n\nReset Code: ${issued.rawToken}`,
+            htmlBody: `<div style="font-family:Arial,sans-serif;padding:24px;background:#F5F7FB;"><div style="max-width:520px;margin:0 auto;background:#fff;border:1px solid #E5EAF2;border-radius:10px;padding:24px;"><h2 style="margin:0 0 8px;color:#182235;">Reset your password</h2><p style="color:#334155;font-size:14px;">Click below or paste the reset code in the sign-in screen within 15 minutes.</p><p style="margin:18px 0;"><a href="${escapeHtml(resetLink)}" style="background:#6558F5;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600;">Reset Password</a></p><p style="font-size:12px;color:#64748B;">Reset code: <code>${escapeHtml(issued.rawToken)}</code></p></div></div>`,
           });
         } else if (process.env.NODE_ENV !== 'production') {
           console.info(`[Password Reset Preview] ${rawEmail} -> ${resetLink}`);
@@ -409,7 +432,9 @@ async function startServer() {
           : 'If an account matches that Email ID, a password reset link was logged on the server. Ask your workspace admin or check server logs for the reset code.',
       });
     } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Unable to process reset request.' });
+      const msg = err instanceof Error ? err.message : 'Unable to process reset request.';
+      const status = msg.includes('APP_URL') ? 503 : 500;
+      return res.status(status).json({ error: msg });
     }
   });
 
@@ -426,25 +451,32 @@ async function startServer() {
         return res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
       }
 
-      const db = await loadDatabase();
       const tokenHash = hashResetToken(rawToken);
-      const now = Date.now();
-      const idx = db.passwordResets.findIndex((r) => r.tokenHash === tokenHash && r.expiresAt > now);
+      const nextPasswordHash = hashPassword(newPassword);
 
-      if (idx === -1) {
+      const outcome = await mutateDatabase((db) => {
+        const now = Date.now();
+        const idx = db.passwordResets.findIndex((r) => r.tokenHash === tokenHash && r.expiresAt > now);
+        if (idx === -1) {
+          return { status: 'invalid' as const };
+        }
+        const resetEntry = db.passwordResets[idx];
+        const account = findUserById(db, resetEntry.userId) || findUserByEmail(db, resetEntry.email);
+        if (!account) {
+          return { status: 'missing' as const };
+        }
+        account.passwordHash = nextPasswordHash;
+        account.sessionEpoch = (account.sessionEpoch || 0) + 1;
+        db.passwordResets.splice(idx, 1);
+        return { status: 'ok' as const };
+      });
+
+      if (outcome.status === 'invalid') {
         return res.status(400).json({ error: 'Invalid or expired password reset token.' });
       }
-
-      const resetEntry = db.passwordResets[idx];
-      const account = findUserById(db, resetEntry.userId) || findUserByEmail(db, resetEntry.email);
-      if (!account) {
+      if (outcome.status === 'missing') {
         return res.status(404).json({ error: 'Account not found.' });
       }
-
-      account.passwordHash = hashPassword(newPassword);
-      account.sessionEpoch = (account.sessionEpoch || 0) + 1;
-      db.passwordResets.splice(idx, 1);
-      await persistDatabase(db);
 
       return res.json({
         ok: true,
@@ -480,41 +512,44 @@ async function startServer() {
         return res.status(401).json({ error: 'Google account email could not be verified.' });
       }
 
-      const db = await loadDatabase();
-      let account = findUserByEmail(db, verifiedEmail);
-      const cleanName =
-        sanitizePlainText(String(profile.name || ''), 80) ||
-        account?.name ||
-        verifiedEmail.split('@')[0];
+      const fallbackName = sanitizePlainText(String(profile.name || ''), 80);
+      const outcome = await mutateDatabase((db) => {
+        let account = findUserByEmail(db, verifiedEmail);
+        const cleanName = fallbackName || account?.name || verifiedEmail.split('@')[0];
 
-      if (account) {
-        account.googleLinked = true;
-        if (!account.name) account.name = cleanName;
-      } else {
-        account = {
-          userId: `usr-${crypto.randomBytes(5).toString('hex')}`,
-          name: cleanName,
-          email: verifiedEmail,
-          googleLinked: true,
-          createdAt: new Date().toISOString(),
+        if (account) {
+          account.googleLinked = true;
+          if (!account.name) account.name = cleanName;
+        } else {
+          account = {
+            userId: `usr-${crypto.randomBytes(5).toString('hex')}`,
+            name: cleanName,
+            email: verifiedEmail,
+            googleLinked: true,
+            sessionEpoch: 0,
+            createdAt: new Date().toISOString(),
+          };
+          db.users.push(account);
+        }
+
+        const activeWs = linkUserMembershipAndEnsureWorkspace(db, account);
+        const member = activeWs.members.find(
+          (m) => m.userId === account!.userId || m.email.toLowerCase() === verifiedEmail
+        );
+        const role: WorkspaceRole = member?.role || 'admin';
+        const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role, true);
+        return {
+          userPayload,
+          sessionEpoch: account.sessionEpoch || 0,
+          settings: { ...activeWs.settings },
         };
-        db.users.push(account);
-      }
+      });
 
-      const activeWs = linkUserMembershipAndEnsureWorkspace(db, account);
-      const member = activeWs.members.find(
-        (m) => m.userId === account!.userId || m.email.toLowerCase() === verifiedEmail
-      );
-      const role: WorkspaceRole = member?.role || 'admin';
-      await persistDatabase(db);
-
-      const userPayload = buildWorkspaceUserPayload(db, account, activeWs, role, true);
-      const sessionToken = createSessionToken(userPayload, account.sessionEpoch || 0);
-
+      const sessionToken = createSessionToken(outcome.userPayload, outcome.sessionEpoch);
       return res.json({
         sessionToken,
-        user: userPayload,
-        settings: activeWs.settings,
+        user: outcome.userPayload,
+        settings: outcome.settings,
       });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Google sign-in verification failed.' });
@@ -543,29 +578,50 @@ async function startServer() {
         return res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
       }
 
-      const ctx = await resolveContext(req, res);
-      if (!ctx) return;
-
-      if (ctx.account.passwordHash) {
-        if (!currentPassword || !verifyPassword(currentPassword, ctx.account.passwordHash)) {
-          return res.status(401).json({ error: 'Current password is incorrect.' });
-        }
+      const session = req.workspaceUser;
+      if (!session) {
+        return res.status(401).json({ error: 'Authentication required.' });
       }
 
-      ctx.account.passwordHash = hashPassword(newPassword);
-      ctx.account.sessionEpoch = (ctx.account.sessionEpoch || 0) + 1;
-      await persistDatabase(ctx.db);
+      const nextHash = hashPassword(newPassword);
+      const outcome = await mutateDatabase((db) => {
+        const account = findUserById(db, session.userId) || findUserByEmail(db, session.email);
+        if (!account) return { status: 'missing' as const };
+        const resolved = resolveWorkspaceForSession(db, account, session.activeWorkspaceId);
+        if (!resolved) return { status: 'forbidden' as const };
+        if (account.passwordHash) {
+          if (!currentPassword || !verifyPassword(currentPassword, account.passwordHash)) {
+            return { status: 'bad_password' as const };
+          }
+        }
+        account.passwordHash = nextHash;
+        account.sessionEpoch = (account.sessionEpoch || 0) + 1;
+        const updatedUser = buildWorkspaceUserPayload(
+          db,
+          account,
+          resolved.workspace,
+          resolved.role,
+          session.googleConnected
+        );
+        return {
+          status: 'ok' as const,
+          updatedUser,
+          sessionEpoch: account.sessionEpoch,
+        };
+      });
 
-      const updatedUser = buildWorkspaceUserPayload(
-        ctx.db,
-        ctx.account,
-        ctx.workspace,
-        ctx.role,
-        req.workspaceUser?.googleConnected
-      );
-      const sessionToken = createSessionToken(updatedUser, ctx.account.sessionEpoch);
+      if (outcome.status === 'missing') {
+        return res.status(401).json({ error: 'Account no longer exists. Please sign in again.' });
+      }
+      if (outcome.status === 'forbidden') {
+        return res.status(403).json({ error: 'You do not belong to any active workspace.' });
+      }
+      if (outcome.status === 'bad_password') {
+        return res.status(401).json({ error: 'Current password is incorrect.' });
+      }
 
-      return res.json({ ok: true, sessionToken, user: updatedUser });
+      const sessionToken = createSessionToken(outcome.updatedUser, outcome.sessionEpoch);
+      return res.json({ ok: true, sessionToken, user: outcome.updatedUser });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update password.' });
     }
@@ -590,43 +646,55 @@ async function startServer() {
   // Create a new team workspace (caller becomes admin)
   app.post('/api/workspaces', async (req: AuthedRequest, res) => {
     try {
-      const ctx = await resolveContext(req, res);
-      if (!ctx) return;
+      const session = req.workspaceUser;
+      if (!session) return res.status(401).json({ error: 'Authentication required.' });
+
       const cleanName = sanitizePlainText(String(req.body?.name || ''), 80);
       if (!cleanName || cleanName.length < 2) {
         return res.status(400).json({ error: 'Workspace name must be at least 2 characters.' });
       }
 
-      const newWs = createWorkspaceRecord({
-        name: cleanName,
-        owner: {
-          userId: ctx.account.userId,
-          name: ctx.account.name,
-          email: ctx.account.email,
-        },
+      const outcome = await mutateDatabase((db) => {
+        const account = findUserById(db, session.userId) || findUserByEmail(db, session.email);
+        if (!account) return null;
+        const newWs = createWorkspaceRecord({
+          name: cleanName,
+          owner: {
+            userId: account.userId,
+            name: account.name,
+            email: account.email,
+          },
+        });
+        db.workspaces.push(newWs);
+        const userPayload = buildWorkspaceUserPayload(
+          db,
+          account,
+          newWs,
+          'admin',
+          session.googleConnected
+        );
+        return {
+          userPayload,
+          sessionEpoch: account.sessionEpoch || 0,
+          workspace: {
+            workspaceId: newWs.workspaceId,
+            name: newWs.name,
+            role: 'admin' as WorkspaceRole,
+            memberCount: newWs.members.length,
+            createdAt: newWs.createdAt,
+          },
+        };
       });
-      ctx.db.workspaces.push(newWs);
-      await persistDatabase(ctx.db);
 
-      const userPayload = buildWorkspaceUserPayload(
-        ctx.db,
-        ctx.account,
-        newWs,
-        'admin',
-        req.workspaceUser?.googleConnected
-      );
-      const sessionToken = createSessionToken(userPayload, ctx.account.sessionEpoch || 0);
+      if (!outcome) {
+        return res.status(401).json({ error: 'Account no longer exists. Please sign in again.' });
+      }
 
+      const sessionToken = createSessionToken(outcome.userPayload, outcome.sessionEpoch);
       return res.status(201).json({
         sessionToken,
-        user: userPayload,
-        workspace: {
-          workspaceId: newWs.workspaceId,
-          name: newWs.name,
-          role: 'admin' as WorkspaceRole,
-          memberCount: newWs.members.length,
-          createdAt: newWs.createdAt,
-        },
+        user: outcome.userPayload,
+        workspace: outcome.workspace,
       });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create workspace.' });
@@ -690,25 +758,34 @@ async function startServer() {
         return res.status(400).json({ error: 'Role must be admin, editor, or viewer.' });
       }
 
-      const existingMember = ctx.workspace.members.find((m) => m.email.toLowerCase() === email);
-      if (existingMember) {
+      const outcome = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return { status: 'missing_ws' as const };
+        const actor = findUserById(db, ctx.account.userId) || findUserByEmail(db, ctx.account.email);
+        const actorMember = actor && ws.members.find((m) => m.userId === actor.userId || m.email.toLowerCase() === actor.email.toLowerCase());
+        if (!actorMember || actorMember.role !== 'admin') return { status: 'forbidden' as const };
+
+        if (ws.members.some((m) => m.email.toLowerCase() === email)) {
+          return { status: 'conflict' as const };
+        }
+        const existingAccount = findUserByEmail(db, email);
+        const memberId = existingAccount?.userId || `pending-${crypto.randomBytes(5).toString('hex')}`;
+        ws.members.push({
+          userId: memberId,
+          email,
+          name: existingAccount?.name || name || email.split('@')[0],
+          role,
+          joinedAt: new Date().toISOString(),
+        });
+        return { status: 'ok' as const, members: buildWorkspaceMemberViews(db, ws) };
+      });
+
+      if (outcome.status === 'missing_ws') return res.status(404).json({ error: 'Workspace not found.' });
+      if (outcome.status === 'forbidden') return res.status(403).json({ error: 'Admin permission required.' });
+      if (outcome.status === 'conflict') {
         return res.status(409).json({ error: `${email} is already a member of this workspace.` });
       }
-
-      const existingAccount = findUserByEmail(ctx.db, email);
-      const memberId = existingAccount?.userId || `pending-${crypto.randomBytes(5).toString('hex')}`;
-      ctx.workspace.members.push({
-        userId: memberId,
-        email,
-        name: existingAccount?.name || name || email.split('@')[0],
-        role,
-        joinedAt: new Date().toISOString(),
-      });
-      await persistDatabase(ctx.db);
-
-      return res.status(201).json({
-        members: buildWorkspaceMemberViews(ctx.db, ctx.workspace),
-      });
+      return res.status(201).json({ members: outcome.members });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to invite member.' });
     }
@@ -726,24 +803,26 @@ async function startServer() {
         return res.status(400).json({ error: 'Role must be admin, editor, or viewer.' });
       }
 
-      const target = ctx.workspace.members.find(
-        (m) => m.userId.toLowerCase() === key || m.email.toLowerCase() === key
-      );
-      if (!target) {
-        return res.status(404).json({ error: 'Workspace member not found.' });
-      }
+      const outcome = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return { status: 'missing' as const };
+        const target = ws.members.find(
+          (m) => m.userId.toLowerCase() === key || m.email.toLowerCase() === key
+        );
+        if (!target) return { status: 'missing' as const };
+        const adminCount = ws.members.filter((m) => m.role === 'admin').length;
+        if (target.role === 'admin' && nextRole !== 'admin' && adminCount <= 1) {
+          return { status: 'last_admin' as const };
+        }
+        target.role = nextRole;
+        return { status: 'ok' as const, members: buildWorkspaceMemberViews(db, ws) };
+      });
 
-      const adminCount = ctx.workspace.members.filter((m) => m.role === 'admin').length;
-      if (target.role === 'admin' && nextRole !== 'admin' && adminCount <= 1) {
+      if (outcome.status === 'missing') return res.status(404).json({ error: 'Workspace member not found.' });
+      if (outcome.status === 'last_admin') {
         return res.status(400).json({ error: 'Workspace must keep at least one Admin.' });
       }
-
-      target.role = nextRole;
-      await persistDatabase(ctx.db);
-
-      return res.json({
-        members: buildWorkspaceMemberViews(ctx.db, ctx.workspace),
-      });
+      return res.json({ members: outcome.members });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update member role.' });
     }
@@ -756,25 +835,27 @@ async function startServer() {
       if (!ctx) return;
 
       const key = decodeURIComponent(req.params.memberKey).toLowerCase();
-      const idx = ctx.workspace.members.findIndex(
-        (m) => m.userId.toLowerCase() === key || m.email.toLowerCase() === key
-      );
-      if (idx === -1) {
-        return res.status(404).json({ error: 'Workspace member not found.' });
-      }
+      const outcome = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return { status: 'missing' as const };
+        const idx = ws.members.findIndex(
+          (m) => m.userId.toLowerCase() === key || m.email.toLowerCase() === key
+        );
+        if (idx === -1) return { status: 'missing' as const };
+        const target = ws.members[idx];
+        const adminCount = ws.members.filter((m) => m.role === 'admin').length;
+        if (target.role === 'admin' && adminCount <= 1) {
+          return { status: 'last_admin' as const };
+        }
+        ws.members.splice(idx, 1);
+        return { status: 'ok' as const, members: buildWorkspaceMemberViews(db, ws) };
+      });
 
-      const target = ctx.workspace.members[idx];
-      const adminCount = ctx.workspace.members.filter((m) => m.role === 'admin').length;
-      if (target.role === 'admin' && adminCount <= 1) {
+      if (outcome.status === 'missing') return res.status(404).json({ error: 'Workspace member not found.' });
+      if (outcome.status === 'last_admin') {
         return res.status(400).json({ error: 'Cannot remove the only Admin from the workspace.' });
       }
-
-      ctx.workspace.members.splice(idx, 1);
-      await persistDatabase(ctx.db);
-
-      return res.json({
-        members: buildWorkspaceMemberViews(ctx.db, ctx.workspace),
-      });
+      return res.json({ members: outcome.members });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove member.' });
     }
@@ -787,36 +868,41 @@ async function startServer() {
       if (!ctx) return;
 
       const key = decodeURIComponent(req.params.memberKey).toLowerCase();
-      const member = ctx.workspace.members.find(
-        (m) => m.userId.toLowerCase() === key || m.email.toLowerCase() === key
-      );
-      if (!member) {
+      const outcome = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        const member = ws?.members.find(
+          (m) => m.userId.toLowerCase() === key || m.email.toLowerCase() === key
+        );
+        if (!member) return { status: 'missing_member' as const };
+        const targetAccount = findUserByEmail(db, member.email);
+        if (!targetAccount) return { status: 'unregistered' as const };
+
+        const { rawToken, tokenHash } = generateResetToken();
+        const now = Date.now();
+        db.passwordResets = db.passwordResets.filter(
+          (r) => r.expiresAt > now && r.email.toLowerCase() !== targetAccount.email.toLowerCase()
+        );
+        db.passwordResets.push({
+          tokenHash,
+          userId: targetAccount.userId,
+          email: targetAccount.email.toLowerCase(),
+          expiresAt: now + 15 * 60 * 1000,
+          createdAt: new Date(now).toISOString(),
+        });
+        return { status: 'ok' as const, email: targetAccount.email, rawToken };
+      });
+
+      if (outcome.status === 'missing_member') {
         return res.status(404).json({ error: 'Workspace member not found.' });
       }
-      const targetAccount = findUserByEmail(ctx.db, member.email);
-      if (!targetAccount) {
+      if (outcome.status === 'unregistered') {
         return res.status(400).json({
           error: 'This invited user has not registered an account yet.',
         });
       }
-
-      const { rawToken, tokenHash } = generateResetToken();
-      const now = Date.now();
-      ctx.db.passwordResets = ctx.db.passwordResets.filter(
-        (r) => r.expiresAt > now && r.email.toLowerCase() !== targetAccount.email.toLowerCase()
-      );
-      ctx.db.passwordResets.push({
-        tokenHash,
-        userId: targetAccount.userId,
-        email: targetAccount.email.toLowerCase(),
-        expiresAt: now + 15 * 60 * 1000,
-        createdAt: new Date(now).toISOString(),
-      });
-      await persistDatabase(ctx.db);
-
       return res.json({
-        email: targetAccount.email,
-        resetToken: rawToken,
+        email: outcome.email,
+        resetToken: outcome.rawToken,
         expiresInMinutes: 15,
       });
     } catch (err) {
@@ -842,12 +928,14 @@ async function startServer() {
         archive: ctx.workspace.archive,
         logs: ctx.workspace.logs,
         weeklyInsights: ctx.workspace.weeklyInsights,
+        weeklyBriefings: ctx.workspace.weeklyBriefings || [],
         isCollecting: isCollectionLocked(ctx.workspace.workspaceId),
         activeWorkspaceId: ctx.workspace.workspaceId,
         activeWorkspaceName: ctx.workspace.name,
         role: ctx.role,
         workspaces: getUserWorkspaceSummaries(ctx.db, ctx.account),
         emailCapabilities: getServerEmailCapabilities(),
+        geminiConfigured: isGeminiConfigured(),
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load state.' });
@@ -901,19 +989,23 @@ async function startServer() {
         existing?.endpointFormat || 'RSS'
       );
 
-      if (existing) {
-        existing.lastChecked = new Date().toISOString();
-        existing.lastHttpStatus = result.httpStatus;
-        existing.validationStatus = result.valid
-          ? 'Valid'
-          : result.httpStatus && result.httpStatus < 400
-            ? 'Warning'
-            : 'Failed';
-        existing.errorDetails = result.error || '';
-        if (result.valid) {
-          existing.lastSuccessfulFetch = existing.lastChecked;
-        }
-        await persistDatabase(ctx.db);
+      if (sourceId) {
+        await mutateDatabase((db) => {
+          const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+          const target = ws?.sources.find((s) => s.sourceId === sourceId);
+          if (!target) return;
+          target.lastChecked = new Date().toISOString();
+          target.lastHttpStatus = result.httpStatus;
+          target.validationStatus = result.valid
+            ? 'Valid'
+            : result.httpStatus && result.httpStatus < 400
+              ? 'Warning'
+              : 'Failed';
+          target.errorDetails = result.error || '';
+          if (result.valid) {
+            target.lastSuccessfulFetch = target.lastChecked;
+          }
+        });
       }
 
       return res.json(result);
@@ -972,8 +1064,10 @@ async function startServer() {
         notes: 'Custom HTTPS feed added by user.',
       };
 
-      ctx.workspace.sources.push(newSource);
-      await persistDatabase(ctx.db);
+      await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        ws?.sources.push(newSource);
+      });
       return res.status(201).json(newSource);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create source.' });
@@ -986,31 +1080,35 @@ async function startServer() {
       const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
-      const target = ctx.workspace.sources.find((s) => s.sourceId === req.params.sourceId);
-      if (!target) {
-        return res.status(404).json({ error: 'Source not found.' });
-      }
-
-      if (typeof req.body?.active === 'boolean') {
-        target.active = req.body.active;
-      }
-      if (typeof req.body?.sourceName === 'string' && req.body.sourceName.trim()) {
-        target.sourceName = sanitizePlainText(req.body.sourceName, 90);
-      }
+      let normalizedEndpointUrl: string | undefined;
       if (typeof req.body?.endpointUrl === 'string' && req.body.endpointUrl.trim()) {
         const check = validateExternalFeedUrl(req.body.endpointUrl, { requireHttps: true });
         if (!check.valid || !check.normalizedUrl) {
           return res.status(400).json({ error: check.error || 'Feed URL must use HTTPS.' });
         }
-        target.endpointUrl = check.normalizedUrl;
-        target.validationStatus = 'Unchecked';
-      }
-      if (typeof req.body?.region === 'string') {
-        target.region = req.body.region as RegionCode;
+        normalizedEndpointUrl = check.normalizedUrl;
       }
 
-      await persistDatabase(ctx.db);
-      return res.json(target);
+      const updated = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        const target = ws?.sources.find((s) => s.sourceId === req.params.sourceId);
+        if (!target) return null;
+        if (typeof req.body?.active === 'boolean') target.active = req.body.active;
+        if (typeof req.body?.sourceName === 'string' && req.body.sourceName.trim()) {
+          target.sourceName = sanitizePlainText(req.body.sourceName, 90);
+        }
+        if (normalizedEndpointUrl) {
+          target.endpointUrl = normalizedEndpointUrl;
+          target.validationStatus = 'Unchecked';
+        }
+        if (typeof req.body?.region === 'string') {
+          target.region = req.body.region as RegionCode;
+        }
+        return { ...target };
+      });
+
+      if (!updated) return res.status(404).json({ error: 'Source not found.' });
+      return res.json(updated);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update source.' });
     }
@@ -1021,12 +1119,15 @@ async function startServer() {
       const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
-      const idx = ctx.workspace.sources.findIndex((s) => s.sourceId === req.params.sourceId);
-      if (idx === -1) {
-        return res.status(404).json({ error: 'Source not found.' });
-      }
-      ctx.workspace.sources.splice(idx, 1);
-      await persistDatabase(ctx.db);
+      const deleted = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return false;
+        const idx = ws.sources.findIndex((s) => s.sourceId === req.params.sourceId);
+        if (idx === -1) return false;
+        ws.sources.splice(idx, 1);
+        return true;
+      });
+      if (!deleted) return res.status(404).json({ error: 'Source not found.' });
       return res.json({ deleted: true });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete source.' });
@@ -1039,30 +1140,35 @@ async function startServer() {
       const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
-      const rule = ctx.workspace.categories.find((c) => c.id === req.params.categoryId);
-      if (!rule) {
-        return res.status(404).json({ error: 'Category rule not found.' });
-      }
+      const outcome = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        const rule = ws?.categories.find((c) => c.id === req.params.categoryId);
+        if (!ws || !rule) return null;
 
-      if (typeof req.body?.enabled === 'boolean') {
-        rule.enabled = req.body.enabled;
-        const enabledSet = new Set(ctx.workspace.settings.enabledCategories);
-        if (rule.enabled) enabledSet.add(rule.category);
-        else enabledSet.delete(rule.category);
-        ctx.workspace.settings.enabledCategories = [...enabledSet];
-      }
-      if (typeof req.body?.priorityWeight === 'number' && Number.isFinite(req.body.priorityWeight)) {
-        rule.priorityWeight = Math.min(2.5, Math.max(0.5, req.body.priorityWeight));
-      }
-      if (Array.isArray(req.body?.keywords)) {
-        rule.keywords = req.body.keywords
-          .map((k: unknown) => sanitizePlainText(String(k), 40).toLowerCase())
-          .filter(Boolean)
-          .slice(0, 60);
-      }
+        if (typeof req.body?.enabled === 'boolean') {
+          rule.enabled = req.body.enabled;
+          const enabledSet = new Set(ws.settings.enabledCategories);
+          if (rule.enabled) enabledSet.add(rule.category);
+          else enabledSet.delete(rule.category);
+          ws.settings.enabledCategories = [...enabledSet];
+        }
+        if (typeof req.body?.priorityWeight === 'number' && Number.isFinite(req.body.priorityWeight)) {
+          rule.priorityWeight = Math.min(2.5, Math.max(0.5, req.body.priorityWeight));
+        }
+        if (Array.isArray(req.body?.keywords)) {
+          rule.keywords = req.body.keywords
+            .map((k: unknown) => sanitizePlainText(String(k), 40).toLowerCase())
+            .filter(Boolean)
+            .slice(0, 60);
+        }
+        return {
+          category: { ...rule },
+          enabledCategories: [...ws.settings.enabledCategories],
+        };
+      });
 
-      await persistDatabase(ctx.db);
-      return res.json({ category: rule, enabledCategories: ctx.workspace.settings.enabledCategories });
+      if (!outcome) return res.status(404).json({ error: 'Category rule not found.' });
+      return res.json(outcome);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update category.' });
     }
@@ -1074,24 +1180,138 @@ async function startServer() {
       const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
+      const updated = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        const article = ws?.archive.find((a) => a.articleId === req.params.articleId);
+        if (!article) return null;
+        if (typeof req.body?.primaryCategory === 'string') {
+          article.primaryCategory = req.body.primaryCategory as PrimaryCategory;
+          article.manuallyRecategorized = true;
+        }
+        if (Array.isArray(req.body?.secondaryTags)) {
+          article.secondaryTags = req.body.secondaryTags
+            .map((t: unknown) => sanitizePlainText(String(t), 35))
+            .filter(Boolean)
+            .slice(0, 8);
+        }
+        return { ...article };
+      });
+      if (!updated) return res.status(404).json({ error: 'Article not found.' });
+      return res.json(updated);
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to recategorize article.' });
+    }
+  });
+
+  // Selective AI analysis: "Why It Matters" + "Industry Impact" (cached per article)
+  app.post('/api/articles/:articleId/analyze', async (req: AuthedRequest, res) => {
+    try {
+      const ctx = await resolveContext(req, res);
+      if (!ctx) return;
+
+      const force = Boolean(req.body?.force);
       const article = ctx.workspace.archive.find((a) => a.articleId === req.params.articleId);
       if (!article) {
         return res.status(404).json({ error: 'Article not found.' });
       }
-      if (typeof req.body?.primaryCategory === 'string') {
-        article.primaryCategory = req.body.primaryCategory as PrimaryCategory;
-        article.manuallyRecategorized = true;
+      if (article.aiAnalysis && !force) {
+        return res.json({ articleId: article.articleId, cached: true, aiAnalysis: article.aiAnalysis });
       }
-      if (Array.isArray(req.body?.secondaryTags)) {
-        article.secondaryTags = req.body.secondaryTags
-          .map((t: unknown) => sanitizePlainText(String(t), 35))
-          .filter(Boolean)
-          .slice(0, 8);
+
+      const allowed = await checkRateLimit(
+        `ai-article:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
+        20,
+        15 * 60 * 1000
+      );
+      if (!allowed) {
+        return res.status(429).json({
+          error: 'Too many AI analysis requests right now. Please wait a few minutes and try again.',
+        });
       }
-      await persistDatabase(ctx.db);
-      return res.json(article);
+
+      const aiAnalysis = await analyzeArticleWithGemini(article);
+      await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        const target = ws?.archive.find((a) => a.articleId === article.articleId);
+        if (target) {
+          target.aiAnalysis = aiAnalysis;
+        }
+      });
+
+      return res.json({ articleId: article.articleId, cached: false, aiAnalysis });
     } catch (err) {
-      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to recategorize article.' });
+      if (err instanceof AiInsightError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to analyze article.',
+      });
+    }
+  });
+
+  // List saved Weekly Executive Briefings
+  app.get('/api/briefing/weekly', async (req: AuthedRequest, res) => {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    return res.json({
+      briefings: ctx.workspace.weeklyBriefings || [],
+      geminiConfigured: isGeminiConfigured(),
+    });
+  });
+
+  // Generate a new Weekly Executive Briefing from top recent articles (Editor or Admin)
+  app.post('/api/briefing/weekly', async (req: AuthedRequest, res) => {
+    try {
+      const ctx = await resolveContext(req, res, ['admin', 'editor']);
+      if (!ctx) return;
+
+      const allowed = await checkRateLimit(
+        `ai-weekly:${ctx.workspace.workspaceId}`,
+        6,
+        15 * 60 * 1000
+      );
+      if (!allowed) {
+        return res.status(429).json({
+          error: 'Weekly briefing generation limit reached temporarily. Please try again in a few minutes.',
+        });
+      }
+
+      const nowMs = Date.now();
+      const sevenDaysAgoMs = nowMs - 7 * 24 * 3600 * 1000;
+      const recent = ctx.workspace.archive.filter((a) => {
+        const pub = Date.parse(a.publicationDate);
+        return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
+      });
+      const pool = recent.length >= 5 ? recent : ctx.workspace.archive.slice(0, 15);
+      const startLabel = new Date(sevenDaysAgoMs).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+      });
+      const endLabel = new Date(nowMs).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      const periodLabel = `${startLabel} – ${endLabel}`;
+
+      const briefing = await generateWeeklyBriefingWithGemini(pool, periodLabel);
+      const savedBriefings = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return [];
+        if (!Array.isArray(ws.weeklyBriefings)) ws.weeklyBriefings = [];
+        ws.weeklyBriefings.unshift(briefing);
+        ws.weeklyBriefings = ws.weeklyBriefings.slice(0, 10);
+        return [...ws.weeklyBriefings];
+      });
+
+      return res.status(201).json({ briefing, briefings: savedBriefings });
+    } catch (err) {
+      if (err instanceof AiInsightError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate weekly briefing.',
+      });
     }
   });
 
@@ -1103,30 +1323,33 @@ async function startServer() {
 
       const articleId = String(req.body?.articleId || '');
       const sessionNote = sanitizePlainText(String(req.body?.sessionNote || ''), 400);
-      const article = ctx.workspace.archive.find((a) => a.articleId === articleId);
-      if (!article) {
-        return res.status(404).json({ error: 'Article not found in archive.' });
-      }
-      const existing = ctx.workspace.weeklyInsights.find((w) => w.articleId === articleId);
-      if (existing) {
-        existing.sessionNote = sessionNote;
-        await persistDatabase(ctx.db);
-        return res.json(existing);
-      }
-      const record = {
-        insightId: `INS-${Date.now().toString(36).toUpperCase()}`,
-        articleId: article.articleId,
-        headline: article.headline,
-        publisher: article.publisher,
-        primaryCategory: article.primaryCategory,
-        mediaRelevanceScore: article.mediaRelevanceScore,
-        articleUrl: article.articleUrl,
-        sessionNote,
-        addedAt: new Date().toISOString(),
-      };
-      ctx.workspace.weeklyInsights.unshift(record);
-      await persistDatabase(ctx.db);
-      return res.status(201).json(record);
+
+      const outcome = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        const article = ws?.archive.find((a) => a.articleId === articleId);
+        if (!ws || !article) return null;
+        const existing = ws.weeklyInsights.find((w) => w.articleId === articleId);
+        if (existing) {
+          existing.sessionNote = sessionNote;
+          return { created: false, record: { ...existing } };
+        }
+        const record = {
+          insightId: `INS-${Date.now().toString(36).toUpperCase()}`,
+          articleId: article.articleId,
+          headline: article.headline,
+          publisher: article.publisher,
+          primaryCategory: article.primaryCategory,
+          mediaRelevanceScore: article.mediaRelevanceScore,
+          articleUrl: article.articleUrl,
+          sessionNote,
+          addedAt: new Date().toISOString(),
+        };
+        ws.weeklyInsights.unshift(record);
+        return { created: true, record };
+      });
+
+      if (!outcome) return res.status(404).json({ error: 'Article not found in archive.' });
+      return res.status(outcome.created ? 201 : 200).json(outcome.record);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save weekly insight.' });
     }
@@ -1137,10 +1360,11 @@ async function startServer() {
       const ctx = await resolveContext(req, res, ['admin', 'editor']);
       if (!ctx) return;
 
-      ctx.workspace.weeklyInsights = ctx.workspace.weeklyInsights.filter(
-        (w) => w.insightId !== req.params.insightId
-      );
-      await persistDatabase(ctx.db);
+      await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return;
+        ws.weeklyInsights = ws.weeklyInsights.filter((w) => w.insightId !== req.params.insightId);
+      });
       return res.json({ deleted: true });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete insight.' });
@@ -1154,97 +1378,103 @@ async function startServer() {
       if (!ctx) return;
 
       const body = req.body || {};
-
-      if (typeof body.workspaceName === 'string' && body.workspaceName.trim().length >= 2) {
-        const cleanWsName = sanitizePlainText(body.workspaceName, 80);
-        ctx.workspace.name = cleanWsName;
-        ctx.workspace.settings.workspaceName = cleanWsName;
-      }
-
       if (body.recipientEmail !== undefined) {
         const email = String(body.recipientEmail).trim();
         if (email && !isValidEmail(email)) {
           return res.status(400).json({ error: 'Invalid recipient email address.' });
         }
-        ctx.workspace.settings.recipientEmail = email;
       }
-
-      if (
-        typeof body.emailDeliveryProvider === 'string' &&
-        ['auto', 'gmail', 'sendgrid', 'postmark', 'resend'].includes(body.emailDeliveryProvider)
-      ) {
-        ctx.workspace.settings.emailDeliveryProvider = body.emailDeliveryProvider as EmailDeliveryProvider;
-      }
-
       if (body.timezone !== undefined) {
         const tz = String(body.timezone).trim();
         if (!isValidTimezone(tz)) {
           return res.status(400).json({ error: 'Invalid IANA timezone identifier.' });
         }
-        ctx.workspace.settings.timezone = tz;
       }
 
-      if (body.deliveryHour !== undefined) {
-        ctx.workspace.settings.deliveryHour = Math.min(23, Math.max(0, Math.floor(Number(body.deliveryHour) || 0)));
-      }
-      if (body.deliveryMinute !== undefined) {
-        ctx.workspace.settings.deliveryMinute = Math.min(59, Math.max(0, Math.floor(Number(body.deliveryMinute) || 0)));
-      }
-      if (body.lookbackHours !== undefined) {
-        ctx.workspace.settings.lookbackHours = Math.min(168, Math.max(6, Math.floor(Number(body.lookbackHours) || 24)));
-      }
-      if (body.maxArticlesInDigest !== undefined) {
-        ctx.workspace.settings.maxArticlesInDigest = Math.min(
-          100,
-          Math.max(5, Math.floor(Number(body.maxArticlesInDigest) || 30))
-        );
-      }
-      if (Array.isArray(body.regions) && body.regions.length > 0) {
-        ctx.workspace.settings.regions = body.regions as RegionCode[];
-      }
-      if (Array.isArray(body.enabledCategories)) {
-        ctx.workspace.settings.enabledCategories = body.enabledCategories as PrimaryCategory[];
-        for (const cat of ctx.workspace.categories) {
-          cat.enabled = ctx.workspace.settings.enabledCategories.includes(cat.category);
+      const updatedSettings = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return null;
+
+        if (typeof body.workspaceName === 'string' && body.workspaceName.trim().length >= 2) {
+          const cleanWsName = sanitizePlainText(body.workspaceName, 80);
+          ws.name = cleanWsName;
+          ws.settings.workspaceName = cleanWsName;
         }
-      }
-      if (body.noNewsBehavior === 'skip' || body.noNewsBehavior === 'short_notice') {
-        ctx.workspace.settings.noNewsBehavior = body.noNewsBehavior;
-      }
-      if (body.archiveRetentionDays !== undefined) {
-        ctx.workspace.settings.archiveRetentionDays = Math.min(
-          365,
-          Math.max(7, Math.floor(Number(body.archiveRetentionDays) || 90))
+        if (body.recipientEmail !== undefined) {
+          ws.settings.recipientEmail = String(body.recipientEmail).trim();
+        }
+        if (
+          typeof body.emailDeliveryProvider === 'string' &&
+          ['auto', 'gmail', 'sendgrid', 'postmark', 'resend'].includes(body.emailDeliveryProvider)
+        ) {
+          ws.settings.emailDeliveryProvider = body.emailDeliveryProvider as EmailDeliveryProvider;
+        }
+        if (body.timezone !== undefined) {
+          ws.settings.timezone = String(body.timezone).trim();
+        }
+        if (body.deliveryHour !== undefined) {
+          ws.settings.deliveryHour = Math.min(23, Math.max(0, Math.floor(Number(body.deliveryHour) || 0)));
+        }
+        if (body.deliveryMinute !== undefined) {
+          ws.settings.deliveryMinute = Math.min(59, Math.max(0, Math.floor(Number(body.deliveryMinute) || 0)));
+        }
+        if (body.lookbackHours !== undefined) {
+          ws.settings.lookbackHours = Math.min(168, Math.max(6, Math.floor(Number(body.lookbackHours) || 24)));
+        }
+        if (body.maxArticlesInDigest !== undefined) {
+          ws.settings.maxArticlesInDigest = Math.min(
+            100,
+            Math.max(5, Math.floor(Number(body.maxArticlesInDigest) || 30))
+          );
+        }
+        if (Array.isArray(body.regions) && body.regions.length > 0) {
+          ws.settings.regions = body.regions as RegionCode[];
+        }
+        if (Array.isArray(body.enabledCategories)) {
+          ws.settings.enabledCategories = body.enabledCategories as PrimaryCategory[];
+          for (const cat of ws.categories) {
+            cat.enabled = ws.settings.enabledCategories.includes(cat.category);
+          }
+        }
+        if (body.noNewsBehavior === 'skip' || body.noNewsBehavior === 'short_notice') {
+          ws.settings.noNewsBehavior = body.noNewsBehavior;
+        }
+        if (body.archiveRetentionDays !== undefined) {
+          ws.settings.archiveRetentionDays = Math.min(
+            365,
+            Math.max(7, Math.floor(Number(body.archiveRetentionDays) || 90))
+          );
+        }
+        if (typeof body.spreadsheetId === 'string') {
+          ws.settings.spreadsheetId = body.spreadsheetId.trim();
+        }
+        if (typeof body.spreadsheetUrl === 'string') {
+          ws.settings.spreadsheetUrl = body.spreadsheetUrl.trim();
+        }
+        if (typeof body.setupCompleted === 'boolean') {
+          ws.settings.setupCompleted = body.setupCompleted;
+        }
+        if (typeof body.walkthroughCompleted === 'boolean') {
+          ws.settings.walkthroughCompleted = body.walkthroughCompleted;
+        }
+        if (typeof body.userName === 'string' && body.userName.trim()) {
+          ws.settings.userName = sanitizePlainText(body.userName, 80);
+        }
+        if (typeof body.automationActive === 'boolean') {
+          ws.settings.automationActive = body.automationActive;
+        }
+
+        ws.settings.nextScheduledRun = computeNextScheduledRunDisplay(
+          ws.settings.timezone,
+          ws.settings.deliveryHour,
+          ws.settings.deliveryMinute,
+          ws.settings.automationActive
         );
-      }
-      if (typeof body.spreadsheetId === 'string') {
-        ctx.workspace.settings.spreadsheetId = body.spreadsheetId.trim();
-      }
-      if (typeof body.spreadsheetUrl === 'string') {
-        ctx.workspace.settings.spreadsheetUrl = body.spreadsheetUrl.trim();
-      }
-      if (typeof body.setupCompleted === 'boolean') {
-        ctx.workspace.settings.setupCompleted = body.setupCompleted;
-      }
-      if (typeof body.walkthroughCompleted === 'boolean') {
-        ctx.workspace.settings.walkthroughCompleted = body.walkthroughCompleted;
-      }
-      if (typeof body.userName === 'string' && body.userName.trim()) {
-        ctx.workspace.settings.userName = sanitizePlainText(body.userName, 80);
-      }
-      if (typeof body.automationActive === 'boolean') {
-        ctx.workspace.settings.automationActive = body.automationActive;
-      }
+        return { ...ws.settings };
+      });
 
-      ctx.workspace.settings.nextScheduledRun = computeNextScheduledRunDisplay(
-        ctx.workspace.settings.timezone,
-        ctx.workspace.settings.deliveryHour,
-        ctx.workspace.settings.deliveryMinute,
-        ctx.workspace.settings.automationActive
-      );
-
-      await persistDatabase(ctx.db);
-      return res.json(ctx.workspace.settings);
+      if (!updatedSettings) return res.status(404).json({ error: 'Workspace not found.' });
+      return res.json(updatedSettings);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save settings.' });
     }
@@ -1256,8 +1486,7 @@ async function startServer() {
       const ctx = await resolveContext(req, res);
       if (!ctx) return;
 
-      const dashboardUrl =
-        process.env.APP_URL || `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+      const dashboardUrl = getSafeBaseUrl(req);
       const payload = buildDailyDigest(ctx.workspace.archive, ctx.workspace.settings, dashboardUrl);
       res.json(payload);
     } catch (err) {
@@ -1319,18 +1548,22 @@ async function startServer() {
         return res.status(400).json({ error: result.error });
       }
 
-      ctx.workspace.settings.lastDigestSentAt = new Date().toISOString();
-      ctx.workspace.settings.lastDigestFingerprint = digest.fingerprint;
-      if (ctx.workspace.logs.length > 0) {
-        ctx.workspace.logs[0].emailStatus = 'Sent';
-      }
-      await persistDatabase(ctx.db);
+      const updatedSettings = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return ctx.workspace.settings;
+        ws.settings.lastDigestSentAt = new Date().toISOString();
+        ws.settings.lastDigestFingerprint = digest.fingerprint;
+        if (ws.logs.length > 0) {
+          ws.logs[0].emailStatus = 'Sent';
+        }
+        return { ...ws.settings };
+      });
 
       return res.json({
         ok: true,
         provider: result.provider,
         messageId: result.messageId,
-        settings: ctx.workspace.settings,
+        settings: updatedSettings,
       });
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Server email send failed.' });
@@ -1345,15 +1578,20 @@ async function startServer() {
 
       const fingerprint = typeof req.body?.fingerprint === 'string' ? req.body.fingerprint : '';
       const status = typeof req.body?.status === 'string' ? req.body.status : 'Sent';
-      if (status === 'Sent') {
-        ctx.workspace.settings.lastDigestSentAt = new Date().toISOString();
-        if (fingerprint) ctx.workspace.settings.lastDigestFingerprint = fingerprint;
-      }
-      if (ctx.workspace.logs.length > 0 && req.body?.updateLatestLog) {
-        ctx.workspace.logs[0].emailStatus = status as typeof ctx.workspace.logs[0]['emailStatus'];
-      }
-      await persistDatabase(ctx.db);
-      res.json({ ok: true, settings: ctx.workspace.settings });
+      const updatedSettings = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return null;
+        if (status === 'Sent') {
+          ws.settings.lastDigestSentAt = new Date().toISOString();
+          if (fingerprint) ws.settings.lastDigestFingerprint = fingerprint;
+        }
+        if (ws.logs.length > 0 && req.body?.updateLatestLog) {
+          ws.logs[0].emailStatus = status as typeof ws.logs[0]['emailStatus'];
+        }
+        return { ...ws.settings };
+      });
+      if (!updatedSettings) return res.status(404).json({ error: 'Workspace not found.' });
+      res.json({ ok: true, settings: updatedSettings });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to record send status.' });
     }

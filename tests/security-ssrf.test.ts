@@ -125,6 +125,17 @@ describe('SSRF & outbound URL hardening', () => {
     assert.equal(targetUrl.startsWith('http://'), true);
   });
 
+  it('enforces bounded DNS lookup timeout', async () => {
+    await assert.rejects(
+      () =>
+        resolveAndValidateOutboundUrl('https://slow-dns.example/rss.xml', {
+          dnsTimeoutMs: 40,
+          dnsResolver: () => new Promise(() => undefined),
+        }),
+      /DNS resolution timed out/i
+    );
+  });
+
   it('sanitizes HTML, article links, and email header values', () => {
     assert.equal(escapeHtml('<script>alert("x")</script>'), '&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt;');
     assert.equal(sanitizeArticleLink('javascript:alert(1)'), '');

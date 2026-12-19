@@ -1,5 +1,6 @@
 import type {
   AppSettings,
+  ArticleAiAnalysis,
   ArticleRecord,
   CategoryRuleConfig,
   DigestPayload,
@@ -10,6 +11,7 @@ import type {
   ServerEmailCapabilities,
   SourceGroupCode,
   SourceRecord,
+  WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
   WorkspaceMemberView,
   WorkspaceRole,
@@ -24,12 +26,14 @@ export interface BootstrapResponse {
   archive: ArticleRecord[];
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
+  weeklyBriefings?: WeeklyExecutiveBriefing[];
   isCollecting: boolean;
   activeWorkspaceId: string;
   activeWorkspaceName: string;
   role: WorkspaceRole;
   workspaces: WorkspaceSummary[];
   emailCapabilities: ServerEmailCapabilities;
+  geminiConfigured?: boolean;
 }
 
 export interface AuthStatusResponse {
@@ -297,4 +301,26 @@ export const api = {
     requestJson<HealthCheckReport>('/api/health-check', {
       method: 'POST',
     }),
+
+  analyzeArticle: (articleId: string, force = false) =>
+    requestJson<{ articleId: string; cached: boolean; aiAnalysis: ArticleAiAnalysis }>(
+      `/api/articles/${encodeURIComponent(articleId)}/analyze`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ force }),
+      }
+    ),
+
+  getWeeklyBriefings: () =>
+    requestJson<{ briefings: WeeklyExecutiveBriefing[]; geminiConfigured: boolean }>(
+      '/api/briefing/weekly'
+    ),
+
+  generateWeeklyBriefing: () =>
+    requestJson<{ briefing: WeeklyExecutiveBriefing; briefings: WeeklyExecutiveBriefing[] }>(
+      '/api/briefing/weekly',
+      {
+        method: 'POST',
+      }
+    ),
 };

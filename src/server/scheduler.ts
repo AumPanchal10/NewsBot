@@ -10,6 +10,7 @@ import {
 import type { ExecutionLog } from '../shared/types.ts';
 
 const DELIVERY_LEASE_MS = 10 * 60 * 1000;
+const DELIVERY_HEARTBEAT_MS = 60 * 1000;
 const MAX_DELIVERY_ATTEMPTS = 3;
 const CATCH_UP_WINDOW_MINUTES = 6 * 60; // 6-hour catch-up window after scheduled time
 
@@ -136,22 +137,44 @@ export async function claimScheduledDelivery(
   });
 }
 
+export async function renewScheduledDeliveryLease(
+  idempotencyKey: string,
+  ownerInstanceId = INSTANCE_ID,
+  leaseDurationMs = DELIVERY_LEASE_MS,
+  nowMs = Date.now()
+): Promise<boolean> {
+  return mutateDatabase((db) => {
+    const entry = db.scheduledDeliveries.find((d) => d.idempotencyKey === idempotencyKey);
+    if (!entry || entry.ownerInstanceId !== ownerInstanceId) {
+      return false;
+    }
+    if (entry.status !== 'claimed' && entry.status !== 'collecting') {
+      return false;
+    }
+    entry.leaseExpiresAt = nowMs + leaseDurationMs;
+    entry.updatedAt = new Date(nowMs).toISOString();
+    return true;
+  });
+}
+
 async function finalizeScheduledDelivery(
   idempotencyKey: string,
+  ownerInstanceId: string,
   patch: Partial<
     Pick<
       ScheduledDeliveryRecord,
       'status' | 'executionId' | 'digestFingerprint' | 'emailStatus' | 'lastError'
     >
   >
-): Promise<void> {
-  await mutateDatabase((db) => {
+): Promise<boolean> {
+  return mutateDatabase((db) => {
     const entry = db.scheduledDeliveries.find((d) => d.idempotencyKey === idempotencyKey);
-    if (!entry) return;
+    if (!entry || entry.ownerInstanceId !== ownerInstanceId) return false;
     Object.assign(entry, patch, {
       leaseExpiresAt: 0,
       updatedAt: new Date().toISOString(),
     });
+    return true;
   });
 }
 
@@ -176,16 +199,33 @@ export async function runSchedulerTick(now = new Date()): Promise<void> {
     }
 
     const idempotencyKey = claim.record.idempotencyKey;
+    const ownerInstanceId = claim.record.ownerInstanceId;
+    let deliveryLeaseLost = false;
+    const heartbeatTimer = setInterval(() => {
+      renewScheduledDeliveryLease(idempotencyKey, ownerInstanceId)
+        .then((renewed) => {
+          if (!renewed) deliveryLeaseLost = true;
+        })
+        .catch(() => undefined);
+    }, DELIVERY_HEARTBEAT_MS);
+    heartbeatTimer.unref?.();
+
     try {
-      await mutateDatabase((txDb) => {
+      const movedToCollecting = await mutateDatabase((txDb) => {
         const entry = txDb.scheduledDeliveries.find((d) => d.idempotencyKey === idempotencyKey);
-        if (entry) {
-          entry.status = 'collecting';
-          entry.updatedAt = new Date().toISOString();
+        if (!entry || entry.ownerInstanceId !== ownerInstanceId) {
+          return false;
         }
+        entry.status = 'collecting';
+        entry.updatedAt = new Date().toISOString();
+        return true;
       });
+      if (!movedToCollecting) continue;
 
       const runResult = await runCollectionPipeline('Scheduled', ws.workspaceId);
+      if (deliveryLeaseLost) {
+        continue;
+      }
 
       // Build email decision from freshest state
       let finalEmailStatus: ExecutionLog['emailStatus'] = 'Not Triggered';
@@ -201,6 +241,11 @@ export async function runSchedulerTick(now = new Date()): Promise<void> {
       } | null = null;
 
       await mutateDatabase((txDb) => {
+        const entry = txDb.scheduledDeliveries.find((d) => d.idempotencyKey === idempotencyKey);
+        if (!entry || entry.ownerInstanceId !== ownerInstanceId) {
+          deliveryLeaseLost = true;
+          return;
+        }
         const refreshedWs = txDb.workspaces.find((w) => w.workspaceId === ws.workspaceId);
         if (!refreshedWs) return;
 
@@ -240,12 +285,21 @@ export async function runSchedulerTick(now = new Date()): Promise<void> {
         }
       });
 
+      if (deliveryLeaseLost) {
+        continue;
+      }
+
       if (emailJob) {
         const sendResult = await sendEmailViaServerProvider(emailJob);
         if (sendResult.sent) {
           finalEmailStatus = 'Sent';
           finalDeliveryStatus = 'sent';
           await mutateDatabase((txDb) => {
+            const entry = txDb.scheduledDeliveries.find((d) => d.idempotencyKey === idempotencyKey);
+            if (!entry || entry.ownerInstanceId !== ownerInstanceId) {
+              deliveryLeaseLost = true;
+              return;
+            }
             const refreshedWs = txDb.workspaces.find((w) => w.workspaceId === ws.workspaceId);
             if (!refreshedWs) return;
             refreshedWs.settings.lastDigestSentAt = new Date().toISOString();
@@ -257,6 +311,8 @@ export async function runSchedulerTick(now = new Date()): Promise<void> {
           finalDeliveryStatus = 'failed';
           lastError = sendResult.error || 'Server email delivery failed.';
           await mutateDatabase((txDb) => {
+            const entry = txDb.scheduledDeliveries.find((d) => d.idempotencyKey === idempotencyKey);
+            if (!entry || entry.ownerInstanceId !== ownerInstanceId) return;
             const refreshedWs = txDb.workspaces.find((w) => w.workspaceId === ws.workspaceId);
             if (!refreshedWs) return;
             if (refreshedWs.logs.length > 0) {
@@ -267,19 +323,25 @@ export async function runSchedulerTick(now = new Date()): Promise<void> {
         }
       }
 
-      await finalizeScheduledDelivery(idempotencyKey, {
-        status: finalDeliveryStatus,
-        executionId: runResult.log.executionId,
-        digestFingerprint,
-        emailStatus: finalEmailStatus,
-        lastError,
-      });
+      if (!deliveryLeaseLost) {
+        await finalizeScheduledDelivery(idempotencyKey, ownerInstanceId, {
+          status: finalDeliveryStatus,
+          executionId: runResult.log.executionId,
+          digestFingerprint,
+          emailStatus: finalEmailStatus,
+          lastError,
+        });
+      }
     } catch (err) {
-      await finalizeScheduledDelivery(idempotencyKey, {
-        status: 'failed',
-        emailStatus: 'Failed',
-        lastError: err instanceof Error ? err.message : 'Scheduled delivery failed.',
-      });
+      if (!deliveryLeaseLost) {
+        await finalizeScheduledDelivery(idempotencyKey, ownerInstanceId, {
+          status: 'failed',
+          emailStatus: 'Failed',
+          lastError: err instanceof Error ? err.message : 'Scheduled delivery failed.',
+        });
+      }
+    } finally {
+      clearInterval(heartbeatTimer);
     }
   }
 }

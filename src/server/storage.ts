@@ -10,6 +10,7 @@ import type {
   CategoryRuleConfig,
   ExecutionLog,
   SourceRecord,
+  WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
   WorkspaceMemberView,
   WorkspaceRole,
@@ -51,6 +52,7 @@ export interface WorkspaceRecord {
   archive: ArticleRecord[];
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
+  weeklyBriefings: WeeklyExecutiveBriefing[];
 }
 
 export interface PasswordResetRecord {
@@ -98,6 +100,12 @@ export interface CollectionLockRecord {
   startedAt: string;
 }
 
+export interface RateLimitBucketRecord {
+  key: string;
+  count: number;
+  resetAt: number;
+}
+
 export interface PersistentDatabase {
   schemaVersion: number;
   users: AuthAccountRecord[];
@@ -106,6 +114,7 @@ export interface PersistentDatabase {
   revokedSessions: RevokedSessionRecord[];
   scheduledDeliveries: ScheduledDeliveryRecord[];
   collectionLocks: CollectionLockRecord[];
+  rateLimits: RateLimitBucketRecord[];
 }
 
 const LOCK_STALE_MS = 30 * 1000;
@@ -113,6 +122,7 @@ const LOCK_RETRY_MS = 25;
 const LOCK_TIMEOUT_MS = 10 * 1000;
 const MAX_REVOKED_RECORDS = 5000;
 const MAX_DELIVERY_RECORDS = 2000;
+const MAX_RATE_LIMIT_BUCKETS = 10000;
 
 function getStoragePaths(): { dataDir: string; dbPath: string; lockPath: string } {
   const dataDir = process.env.DATA_DIR
@@ -229,6 +239,7 @@ export function createWorkspaceRecord(params: {
     archive: [],
     logs: [],
     weeklyInsights: [],
+    weeklyBriefings: [],
   };
 }
 
@@ -242,6 +253,7 @@ export function createInitialDatabase(): PersistentDatabase {
     revokedSessions: [],
     scheduledDeliveries: [],
     collectionLocks: [],
+    rateLimits: [],
     workspaces: [
       {
         workspaceId: 'ws-default',
@@ -255,6 +267,7 @@ export function createInitialDatabase(): PersistentDatabase {
         archive: [],
         logs: [],
         weeklyInsights: [],
+        weeklyBriefings: [],
       },
     ],
   };
@@ -270,6 +283,9 @@ function pruneEphemeralRecords(db: PersistentDatabase, nowMs = Date.now()): void
   db.scheduledDeliveries = (db.scheduledDeliveries || [])
     .filter((d) => Date.parse(d.updatedAt) >= cutoffMs || d.leaseExpiresAt > nowMs)
     .slice(-MAX_DELIVERY_RECORDS);
+  db.rateLimits = (db.rateLimits || [])
+    .filter((b) => b.resetAt > nowMs)
+    .slice(-MAX_RATE_LIMIT_BUCKETS);
 }
 
 /**
@@ -326,6 +342,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
         archive: Array.isArray(ws.archive) ? ws.archive : [],
         logs: Array.isArray(ws.logs) ? ws.logs : [],
         weeklyInsights: Array.isArray(ws.weeklyInsights) ? ws.weeklyInsights : [],
+        weeklyBriefings: Array.isArray(ws.weeklyBriefings) ? ws.weeklyBriefings : [],
       };
     });
 
@@ -344,6 +361,9 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
         : [],
       collectionLocks: Array.isArray(parsed.collectionLocks)
         ? (parsed.collectionLocks as CollectionLockRecord[])
+        : [],
+      rateLimits: Array.isArray(parsed.rateLimits)
+        ? (parsed.rateLimits as RateLimitBucketRecord[])
         : [],
     };
     pruneEphemeralRecords(db, nowMs);
@@ -396,6 +416,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
     revokedSessions: [],
     scheduledDeliveries: [],
     collectionLocks: [],
+    rateLimits: [],
     workspaces: [
       {
         workspaceId: 'ws-default',
@@ -411,6 +432,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
         weeklyInsights: Array.isArray(parsed.weeklyInsights)
           ? (parsed.weeklyInsights as WeeklyInsightRecord[])
           : [],
+        weeklyBriefings: [],
       },
     ],
   };
@@ -712,10 +734,66 @@ export async function acquireCollectionLease(
   });
 }
 
+export function isCollectionLeaseOwner(
+  db: PersistentDatabase,
+  workspaceId: string,
+  ownerInstanceId = INSTANCE_ID,
+  nowMs = Date.now()
+): boolean {
+  const lock = db.collectionLocks.find((l) => l.workspaceId === workspaceId);
+  return Boolean(lock && lock.ownerInstanceId === ownerInstanceId && lock.leaseExpiresAt > nowMs);
+}
+
+export async function renewCollectionLease(
+  workspaceId: string,
+  leaseDurationMs = 5 * 60 * 1000,
+  ownerInstanceId = INSTANCE_ID
+): Promise<boolean> {
+  return mutateDatabase((db) => {
+    const now = Date.now();
+    const existing = db.collectionLocks.find((l) => l.workspaceId === workspaceId);
+    if (!existing || existing.ownerInstanceId !== ownerInstanceId) {
+      return false;
+    }
+    existing.leaseExpiresAt = now + leaseDurationMs;
+    return true;
+  });
+}
+
 export async function releaseCollectionLease(workspaceId: string): Promise<void> {
   await mutateDatabase((db) => {
     db.collectionLocks = db.collectionLocks.filter(
       (l) => !(l.workspaceId === workspaceId && l.ownerInstanceId === INSTANCE_ID)
     );
+  });
+}
+
+/**
+ * Deployment-aware rate-limit adapter backed by PersistentDatabase.
+ * Swap this single function for Redis/Firestore transactions when scaling horizontally.
+ */
+export async function checkDurableRateLimit(
+  key: string,
+  maxRequests: number,
+  windowMs: number,
+  nowMs = Date.now()
+): Promise<boolean> {
+  return mutateDatabase((db) => {
+    if (!Array.isArray(db.rateLimits)) db.rateLimits = [];
+    const existing = db.rateLimits.find((b) => b.key === key);
+    if (!existing || existing.resetAt <= nowMs) {
+      if (existing) {
+        existing.count = 1;
+        existing.resetAt = nowMs + windowMs;
+      } else {
+        db.rateLimits.push({ key, count: 1, resetAt: nowMs + windowMs });
+      }
+      return true;
+    }
+    if (existing.count >= maxRequests) {
+      return false;
+    }
+    existing.count += 1;
+    return true;
   });
 }

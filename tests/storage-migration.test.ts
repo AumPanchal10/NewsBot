@@ -86,6 +86,8 @@ describe('Transactional storage & legacy migration', () => {
     assert.deepEqual(db.revokedSessions, []);
     assert.deepEqual(db.scheduledDeliveries, []);
     assert.deepEqual(db.collectionLocks, []);
+    assert.deepEqual(db.rateLimits, []);
+    assert.deepEqual(db.workspaces[0].weeklyBriefings, []);
   });
 
   it('serializes concurrent mutateDatabase calls without losing writes', async () => {

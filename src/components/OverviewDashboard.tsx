@@ -1,9 +1,13 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
+import { Loader2, Sparkles } from 'lucide-react';
+import { api } from '../lib/api';
+import { computeIndustryRelevance } from '../shared/industryRelevance';
 import type {
   AppSettings,
   ArticleRecord,
   ExecutionLog,
   SourceRecord,
+  WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
 } from '../shared/types';
 
@@ -13,8 +17,12 @@ interface OverviewDashboardProps {
   archive: ArticleRecord[];
   logs: ExecutionLog[];
   weeklyInsights: WeeklyInsightRecord[];
+  weeklyBriefings?: WeeklyExecutiveBriefing[];
+  canGenerateBriefing?: boolean;
   isCollecting: boolean;
   onRunCollection: () => void;
+  onRefresh?: () => Promise<void>;
+  onNotify?: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
 export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
@@ -23,9 +31,36 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   archive,
   logs,
   weeklyInsights,
+  weeklyBriefings = [],
+  canGenerateBriefing = true,
   isCollecting,
   onRunCollection,
+  onRefresh,
+  onNotify,
 }) => {
+  const [generatingBriefing, setGeneratingBriefing] = useState(false);
+  const [briefingError, setBriefingError] = useState<string | null>(null);
+  const [latestLocalBriefing, setLatestLocalBriefing] = useState<WeeklyExecutiveBriefing | null>(null);
+
+  const activeBriefing = latestLocalBriefing || weeklyBriefings[0] || null;
+
+  const handleGenerateBriefing = async () => {
+    setGeneratingBriefing(true);
+    setBriefingError(null);
+    try {
+      const res = await api.generateWeeklyBriefing();
+      setLatestLocalBriefing(res.briefing);
+      await onRefresh?.();
+      onNotify?.('Weekly Executive Briefing generated.', 'success');
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : 'Unable to generate weekly briefing.';
+      setBriefingError(message);
+      onNotify?.(message, 'error');
+    } finally {
+      setGeneratingBriefing(false);
+    }
+  };
   const stats = useMemo(() => {
     const now = Date.now();
     const last24hCutoff = now - 24 * 3600 * 1000;
@@ -223,6 +258,131 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </div>
       </div>
 
+      {/* Weekly Executive Briefing */}
+      <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 className="font-display text-base font-semibold text-[#182235]">
+              Weekly Executive Briefing
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Synthesizes the top stories from the last 7 days on demand—no extra cost until you click generate.
+            </p>
+          </div>
+          {canGenerateBriefing && (
+            <button
+              type="button"
+              onClick={handleGenerateBriefing}
+              disabled={generatingBriefing || archive.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+            >
+              {generatingBriefing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5" />
+              )}
+              {generatingBriefing
+                ? 'Generating…'
+                : activeBriefing
+                  ? 'Regenerate Briefing'
+                  : 'Generate Weekly Briefing'}
+            </button>
+          )}
+        </div>
+
+        {briefingError && (
+          <div className="rounded-lg border border-[#DC5555]/30 bg-red-50 px-3.5 py-2.5 text-xs text-[#991B1B]">
+            {briefingError}
+          </div>
+        )}
+
+        {!activeBriefing ? (
+          <p className="text-xs text-[#64748B]">
+            No weekly briefing generated yet. Click <strong>Generate Weekly Briefing</strong> to compile five key developments, emerging trends, industry implications, notable company announcements, and discussion questions.
+          </p>
+        ) : (
+          <div className="space-y-4 border-t border-[#E5EAF2] pt-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[#64748B]">
+              <span>
+                Period: <strong className="text-[#182235]">{activeBriefing.periodLabel}</strong> ·{' '}
+                {activeBriefing.articleCountAnalyzed} top stories reviewed
+              </span>
+              <span className="font-mono-tabular">
+                Generated {new Date(activeBriefing.generatedAt).toLocaleString()}
+              </span>
+            </div>
+
+            <div>
+              <div className="font-semibold text-[#182235]">Five Important Developments</div>
+              <ol className="mt-2 space-y-2.5">
+                {activeBriefing.fiveImportantDevelopments.map((item, idx) => (
+                  <li
+                    key={idx}
+                    className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-2.5"
+                  >
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      {item.articleUrl ? (
+                        <a
+                          href={item.articleUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="font-semibold text-[#182235] hover:text-[#6558F5]"
+                        >
+                          {idx + 1}. {item.headline}
+                        </a>
+                      ) : (
+                        <span className="font-semibold text-[#182235]">
+                          {idx + 1}. {item.headline}
+                        </span>
+                      )}
+                      {item.relevanceLabel && (
+                        <span className="font-semibold text-[#E11D48]">{item.relevanceLabel}</span>
+                      )}
+                    </div>
+                    <p className="mt-1 leading-relaxed text-[#475569]">{item.summary}</p>
+                  </li>
+                ))}
+              </ol>
+            </div>
+
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <div className="font-semibold text-[#182235]">Emerging Trends</div>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
+                  {activeBriefing.emergingTrends.map((t, i) => (
+                    <li key={i}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <div className="font-semibold text-[#182235]">Industry Implications</div>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
+                  {activeBriefing.industryImplications.map((t, i) => (
+                    <li key={i}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <div className="font-semibold text-[#182235]">Company Announcements</div>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
+                  {activeBriefing.notableCompanyAnnouncements.map((t, i) => (
+                    <li key={i}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <div className="font-semibold text-[#182235]">Discussion Questions</div>
+                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
+                  {activeBriefing.discussionQuestions.map((t, i) => (
+                    <li key={i}>{t}</li>
+                  ))}
+                </ul>
+              </div>
+            </div>
+          </div>
+        )}
+      </div>
+
       {/* Category & Region Distribution + Recent Priority Feed */}
       <div className="grid gap-6 lg:grid-cols-3">
         <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
@@ -285,45 +445,43 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             </div>
           ) : (
             <div className="mt-4 divide-y divide-[#E5EAF2]">
-              {recentHighPriority.map((article) => (
-                <div key={article.articleId} className="py-3.5 first:pt-0 last:pb-0">
-                  <a
-                    href={article.articleUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
-                  >
-                    {article.headline}
-                  </a>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
-                    <span className="font-medium text-[#334155]">{article.publisher}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>{article.primaryCategory}</span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={
-                        article.priority === 'HIGH PRIORITY'
-                          ? 'font-semibold text-[#6558F5]'
-                          : 'text-[#64748B]'
-                      }
+              {recentHighPriority.map((article) => {
+                const rel = computeIndustryRelevance(article);
+                return (
+                  <div key={article.articleId} className="py-3.5 first:pt-0 last:pb-0">
+                    <a
+                      href={article.articleUrl}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
                     >
-                      {article.priority}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      className={`font-mono-tabular ${
-                        article.mediaRelevanceScore >= 50 ? 'font-semibold text-[#E11D48]' : ''
-                      }`}
-                    >
-                      Media {article.mediaRelevanceScore}/100
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">
-                      {new Date(article.publicationDate).toLocaleDateString()}
-                    </span>
+                      {article.headline}
+                    </a>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
+                      <span className="font-medium text-[#334155]">{article.publisher}</span>
+                      <span aria-hidden="true">·</span>
+                      <span>{article.primaryCategory}</span>
+                      <span aria-hidden="true">·</span>
+                      <span
+                        title={rel.note}
+                        className={`font-semibold ${
+                          rel.level === 'High'
+                            ? 'text-[#E11D48]'
+                            : rel.level === 'Medium'
+                              ? 'text-[#6558F5]'
+                              : 'text-[#64748B]'
+                        }`}
+                      >
+                        {rel.label}
+                      </span>
+                      <span aria-hidden="true">·</span>
+                      <span className="font-mono-tabular">
+                        {new Date(article.publicationDate).toLocaleDateString()}
+                      </span>
+                    </div>
                   </div>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
         </div>
