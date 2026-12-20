@@ -1,6 +1,7 @@
 import crypto from 'node:crypto';
 import { generateDiscussionTopics } from './classifierAndScorer.ts';
 import { escapeHtml } from './security.ts';
+import { groupWatchlistMatches, resolveWatchedTopics } from '../shared/watchlist.ts';
 import type {
   AppSettings,
   ArticleRecord,
@@ -224,6 +225,23 @@ export function buildDailyDigest(
   const discussionTopics = generateDiscussionTopics(windowArticles, 4);
   const uniquePublishers = new Set(windowArticles.map((a) => a.publisher));
 
+  const watchedTopics = resolveWatchedTopics(settings.watchedTopics);
+  const watchlistMatches =
+    watchedTopics.length > 0
+      ? groupWatchlistMatches(windowArticles, settings.watchedTopics, { maxPerTopic: 4 })
+      : [];
+  const watchlistTotalMatches = new Set(
+    watchlistMatches.flatMap((g) => g.articles.map((a) => a.articleId))
+  ).size;
+  const watchlistSection =
+    watchedTopics.length > 0
+      ? {
+          watchedTopics,
+          matches: watchlistMatches,
+          totalMatches: watchlistTotalMatches,
+        }
+      : undefined;
+
   const now = new Date();
   let dateLabel = now.toISOString().slice(0, 10);
   try {
@@ -251,6 +269,34 @@ export function buildDailyDigest(
     topDevelopments.length > 0
       ? topDevelopments.map((a) => renderEmailArticleRow(a, settings.timezone, '#6558F5')).join('')
       : `<tr><td style="padding:16px 0;color:#64748B;font-size:14px;">No new articles matched your configured lookback window and categories.</td></tr>`;
+
+  const watchlistHtml =
+    watchlistSection && watchlistSection.matches.length > 0
+      ? `
+        <div style="background-color:#F5F4FF;border:1px solid #C7D2FE;border-radius:10px;padding:18px 20px;margin-top:24px;">
+          <div style="font-size:12px;font-weight:700;letter-spacing:0.06em;color:#6558F5;margin-bottom:4px;">
+            TECHNOLOGY WATCHLIST UPDATES (${watchlistSection.totalMatches} ${watchlistSection.totalMatches === 1 ? 'MATCH' : 'MATCHES'})
+          </div>
+          <div style="font-size:13px;color:#475569;margin-bottom:12px;">
+            New developments matching your followed topics: ${escapeHtml(watchlistSection.watchedTopics.map((t) => t.label).join(', '))}
+          </div>
+          ${watchlistSection.matches
+            .map(
+              (group) => `
+            <div style="margin-top:12px;">
+              <div style="font-size:12px;font-weight:700;color:#182235;margin-bottom:6px;">
+                ${escapeHtml(group.topic.label)} (${group.articles.length})
+              </div>
+              <table width="100%" cellpadding="0" cellspacing="0" border="0">
+                ${group.articles.map((a) => renderEmailArticleRow(a, settings.timezone, '#6558F5')).join('')}
+              </table>
+            </div>
+          `
+            )
+            .join('')}
+        </div>
+      `
+      : '';
 
   const sectionsHtml = sections
     .map((sec) => {
@@ -337,6 +383,8 @@ export function buildDailyDigest(
                 ${topHtml}
               </table>
 
+              ${watchlistHtml}
+
               ${sectionsHtml}
 
               ${
@@ -384,6 +432,16 @@ export function buildDailyDigest(
       (a, idx) =>
         `${idx + 1}. [${a.priority}] ${a.headline}\n   Source: ${a.publisher} (${formatArticleDate(a.publicationDate, settings.timezone)})\n   URL: ${a.articleUrl}\n   ${a.description}\n`
     ),
+    ...(watchlistSection && watchlistSection.matches.length > 0
+      ? [
+          `=== TECHNOLOGY WATCHLIST UPDATES (${watchlistSection.totalMatches} matches) ===`,
+          ...watchlistSection.matches.flatMap((g) => [
+            `[${g.topic.label}]`,
+            ...g.articles.map((a) => `- ${a.headline} (${a.publisher})\n  ${a.articleUrl}`),
+            '',
+          ]),
+        ]
+      : []),
     ...sections.flatMap((sec) => [
       `=== ${sec.title} ===`,
       ...sec.articles.map(
@@ -412,6 +470,7 @@ export function buildDailyDigest(
     totalNewArticles: windowArticles.length,
     sourcesCoveredCount: uniquePublishers.size,
     topDevelopments,
+    watchlistSection,
     sections,
     discussionTopics,
     subject,

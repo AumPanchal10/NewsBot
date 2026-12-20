@@ -358,6 +358,40 @@ export const DigestPreview: React.FC<DigestPreviewProps> = ({
                 </div>
               </section>
 
+              {/* Technology Watchlist Updates */}
+              {digest.watchlistSection && digest.watchlistSection.matches.length > 0 && (
+                <section className="rounded-xl border border-[#6558F5]/25 bg-[#F5F4FF] p-5 sm:p-6 space-y-4">
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-[#6558F5]">
+                      TECHNOLOGY WATCHLIST UPDATES
+                    </div>
+                    <p className="mt-1 text-xs text-[#475569]">
+                      {digest.watchlistSection.totalMatches}{' '}
+                      {digest.watchlistSection.totalMatches === 1 ? 'development' : 'developments'}{' '}
+                      matched your followed technology areas in this briefing window.
+                    </p>
+                  </div>
+                  <div className="space-y-4">
+                    {digest.watchlistSection.matches.map((group) => (
+                      <div key={group.topic.id} className="rounded-lg border border-[#E5EAF2] bg-white px-4 py-1">
+                        <div className="border-b border-[#E5EAF2] py-2.5 text-xs font-semibold text-[#6558F5]">
+                          {group.topic.label}
+                        </div>
+                        <div>
+                          {group.articles.map((article) => (
+                            <ArticlePreviewRow
+                              key={`wl-${group.topic.id}-${article.articleId}`}
+                              article={article}
+                              timezone={settings.timezone}
+                            />
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+
               {/* Category Sections (including Section 5 Media & Entertainment AI Spotlight) */}
               {digest.sections.map((section) => (
                 <section

@@ -7,9 +7,11 @@ import {
   getWorkspaceAiUsageSummary,
   loadDatabase,
   releaseWorkspaceAiReservation,
+  renewWorkspaceAiReservation,
   reserveWorkspaceAiQuota,
   resetStorageCacheForTesting,
   settleWorkspaceAiReservation,
+  settleWorkspaceAiReservationDetailed,
 } from '../src/server/storage.ts';
 
 async function withTempAiEnv(
@@ -342,7 +344,7 @@ describe('Atomic AI budget reservations', () => {
           nowMs + 600
         );
 
-        // 4. Mid-flight client abort after dispatch -> unknown cost still charged, not counted as failedRequests
+        // 4. Mid-flight client abort after dispatch -> unknown cost charged AND counts as a failed provider attempt
         const r4 = await reserveWorkspaceAiQuota(wsId, 'usr-fail-b', 'article_analysis', {
           maxEstimatedCostUsd: 0.008,
           nowMs: nowMs + 700,
@@ -355,6 +357,7 @@ describe('Atomic AI budget reservations', () => {
           {
             operation: 'article_analysis',
             cancelled: true,
+            providerInvoked: true,
             errorCode: 'CANCELLED',
             reason: 'Client closed request mid-flight.',
             inputTokens: null,
@@ -373,13 +376,15 @@ describe('Atomic AI budget reservations', () => {
         const summaryA = getWorkspaceAiUsageSummary(ws, 'usr-fail-a', nowMs + 900);
         const summaryB = getWorkspaceAiUsageSummary(ws, 'usr-fail-b', nowMs + 900);
 
-        // Successful vs failed tracked separately
+        // Successful vs failed tracked separately (mid-flight abort counts as failed attempt)
         assert.equal(summaryA.requestsToday, 0);
         assert.equal(summaryA.successfulRequests, 0);
-        assert.equal(summaryA.failedRequests, 3);
+        assert.equal(summaryA.failedRequests, 4);
+        assert.equal(summaryA.totalAttempts, 4);
         assert.equal(summaryA.timedOutRequests, 1);
         assert.equal(summaryA.userFailedRequests, 2);
-        assert.equal(summaryB.userFailedRequests, 1);
+        assert.equal(summaryB.userFailedRequests, 2);
+        assert.equal(summaryB.userTotalAttempts, 2);
 
         // Budget includes measured failed cost + unknown fallback charges (0.0013 + 0.004 + 0 + 0.001)
         assert.equal(summaryA.estimatedCostUsd, 0.0063);
@@ -508,5 +513,411 @@ describe('Atomic AI budget reservations', () => {
       }
     );
   });
-});
 
+  it('exhausts daily request quotas on repeated failed provider calls while excluding pre-provider rejections', async () => {
+    await withTempAiEnv(
+      {
+        AI_DAILY_WORKSPACE_MAX_REQUESTS: '3',
+        AI_DAILY_USER_MAX_REQUESTS: '2',
+        AI_DAILY_WORKSPACE_BUDGET_USD: '5.00',
+      },
+      async (wsId) => {
+        const nowMs = Date.now();
+
+        // Pre-provider rejection (NOT_CONFIGURED) must NOT consume quota
+        const pre1 = await reserveWorkspaceAiQuota(wsId, 'usr-a', 'article_analysis', { nowMs });
+        assert.equal(pre1.allowed, true);
+        if (!pre1.allowed) return;
+        await releaseWorkspaceAiReservation(
+          wsId,
+          pre1.reservation.reservationId,
+          {
+            operation: 'article_analysis',
+            ownerToken: pre1.reservation.ownerToken,
+            providerInvoked: false,
+            errorCode: 'NOT_CONFIGURED',
+            costUsd: 0,
+            budgetCostUsd: 0,
+            costStatus: 'zero',
+          },
+          nowMs + 50
+        );
+
+        // Pre-dispatch cancellation must NOT consume quota
+        const pre2 = await reserveWorkspaceAiQuota(wsId, 'usr-a', 'article_analysis', { nowMs: nowMs + 100 });
+        assert.equal(pre2.allowed, true);
+        if (!pre2.allowed) return;
+        await releaseWorkspaceAiReservation(
+          wsId,
+          pre2.reservation.reservationId,
+          {
+            operation: 'article_analysis',
+            ownerToken: pre2.reservation.ownerToken,
+            cancelled: true,
+            providerInvoked: false,
+            errorCode: 'CANCELLED',
+            costUsd: 0,
+            budgetCostUsd: 0,
+            costStatus: 'zero',
+          },
+          nowMs + 150
+        );
+
+        let db = await loadDatabase();
+        let summaryA = getWorkspaceAiUsageSummary(db.workspaces[0], 'usr-a', nowMs + 200);
+        assert.equal(summaryA.failedRequests, 0);
+        assert.equal(summaryA.totalAttempts, 0);
+        assert.equal(summaryA.preProviderRejections, 1);
+
+        // 1st provider-invoked failure for usr-a
+        const f1 = await reserveWorkspaceAiQuota(wsId, 'usr-a', 'article_analysis', { nowMs: nowMs + 200 });
+        assert.equal(f1.allowed, true);
+        if (!f1.allowed) return;
+        await releaseWorkspaceAiReservation(
+          wsId,
+          f1.reservation.reservationId,
+          {
+            operation: 'article_analysis',
+            ownerToken: f1.reservation.ownerToken,
+            providerInvoked: true,
+            errorCode: 'MALFORMED_JSON',
+            costUsd: 0,
+            budgetCostUsd: 0,
+            costStatus: 'zero',
+          },
+          nowMs + 250
+        );
+
+        // 2nd provider-invoked mid-flight cancellation for usr-a -> hits per-user cap (2)
+        const f2 = await reserveWorkspaceAiQuota(wsId, 'usr-a', 'article_analysis', { nowMs: nowMs + 300 });
+        assert.equal(f2.allowed, true);
+        if (!f2.allowed) return;
+        await releaseWorkspaceAiReservation(
+          wsId,
+          f2.reservation.reservationId,
+          {
+            operation: 'article_analysis',
+            ownerToken: f2.reservation.ownerToken,
+            cancelled: true,
+            providerInvoked: true,
+            errorCode: 'CANCELLED',
+            costUsd: null,
+            budgetCostUsd: 0.001,
+            costStatus: 'unknown',
+          },
+          nowMs + 350
+        );
+
+        // usr-a is now blocked by per-user daily quota (0 successes + 2 failures + 0 active = 2)
+        const blockedUser = await reserveWorkspaceAiQuota(wsId, 'usr-a', 'article_analysis', {
+          nowMs: nowMs + 400,
+        });
+        assert.equal(blockedUser.allowed, false);
+
+        // usr-b can still take the final workspace slot (workspace has 2/3 attempts)
+        const f3 = await reserveWorkspaceAiQuota(wsId, 'usr-b', 'weekly_briefing', {
+          nowMs: nowMs + 400,
+        });
+        assert.equal(f3.allowed, true);
+        if (!f3.allowed) return;
+        await releaseWorkspaceAiReservation(
+          wsId,
+          f3.reservation.reservationId,
+          {
+            operation: 'weekly_briefing',
+            ownerToken: f3.reservation.ownerToken,
+            providerInvoked: true,
+            timedOut: true,
+            errorCode: 'TIMEOUT',
+            costUsd: null,
+            budgetCostUsd: 0.002,
+            costStatus: 'unknown',
+          },
+          nowMs + 450
+        );
+
+        // Workspace is now exhausted (0 successes + 3 failures + 0 active = 3)
+        const blockedWs = await reserveWorkspaceAiQuota(wsId, 'usr-c', 'article_analysis', {
+          nowMs: nowMs + 500,
+        });
+        assert.equal(blockedWs.allowed, false);
+
+        db = await loadDatabase();
+        summaryA = getWorkspaceAiUsageSummary(db.workspaces[0], 'usr-a', nowMs + 500);
+        assert.equal(summaryA.successfulRequests, 0);
+        assert.equal(summaryA.failedRequests, 3);
+        assert.equal(summaryA.totalAttempts, 3);
+        assert.equal(summaryA.activeReservations, 0);
+        assert.equal(summaryA.userFailedRequests, 2);
+        assert.equal(summaryA.userTotalAttempts, 2);
+        assert.equal(summaryA.budgetExceeded, true);
+      }
+    );
+  });
+
+  it('renews reservations only for matching ownerToken and blocks settled, released, or expired holds', async () => {
+    await withTempAiEnv(
+      {
+        AI_DAILY_WORKSPACE_MAX_REQUESTS: '10',
+        AI_DAILY_USER_MAX_REQUESTS: '10',
+        AI_DAILY_WORKSPACE_BUDGET_USD: '5.00',
+      },
+      async (wsId) => {
+        const nowMs = Date.now();
+
+        // 1. Valid renewal extends expiresAtMs and increments renewalCount; wrong token rejected
+        const r1 = await reserveWorkspaceAiQuota(wsId, 'usr-1', 'weekly_briefing', {
+          ttlMs: 5_000,
+          nowMs,
+        });
+        assert.equal(r1.allowed, true);
+        if (!r1.allowed) return;
+
+        const badOwner = await renewWorkspaceAiReservation(
+          wsId,
+          r1.reservation.reservationId,
+          'wrong-owner-token',
+          { ttlMs: 5_000, nowMs: nowMs + 1_000 }
+        );
+        assert.equal(badOwner.renewed, false);
+        if (!badOwner.renewed) assert.equal(badOwner.reason, 'owner_mismatch');
+
+        const renewed = await renewWorkspaceAiReservation(
+          wsId,
+          r1.reservation.reservationId,
+          r1.reservation.ownerToken,
+          { ttlMs: 10_000, nowMs: nowMs + 2_000 }
+        );
+        assert.equal(renewed.renewed, true);
+        if (renewed.renewed) {
+          assert.equal(renewed.reservation.renewalCount, 1);
+          assert.equal(renewed.reservation.expiresAtMs, nowMs + 12_000);
+        }
+
+        // Settling r1 makes future renewals return already_settled
+        await settleWorkspaceAiReservation(
+          wsId,
+          r1.reservation.reservationId,
+          'usr-1',
+          {
+            inputTokens: 100,
+            outputTokens: 50,
+            totalTokens: 150,
+            estimatedCostUsd: 0.001,
+            estimated: false,
+            operation: 'weekly_briefing',
+          },
+          nowMs + 2_500,
+          r1.reservation.ownerToken
+        );
+        const afterSettle = await renewWorkspaceAiReservation(
+          wsId,
+          r1.reservation.reservationId,
+          r1.reservation.ownerToken,
+          { nowMs: nowMs + 3_000 }
+        );
+        assert.equal(afterSettle.renewed, false);
+        if (!afterSettle.renewed) assert.equal(afterSettle.reason, 'already_settled');
+
+        // 2. Released reservation cannot be renewed
+        const r2 = await reserveWorkspaceAiQuota(wsId, 'usr-1', 'article_analysis', {
+          ttlMs: 5_000,
+          nowMs: nowMs + 3_000,
+        });
+        assert.equal(r2.allowed, true);
+        if (!r2.allowed) return;
+        await releaseWorkspaceAiReservation(
+          wsId,
+          r2.reservation.reservationId,
+          {
+            operation: 'article_analysis',
+            ownerToken: r2.reservation.ownerToken,
+            providerInvoked: false,
+            cancelled: true,
+          },
+          nowMs + 3_500
+        );
+        const afterRelease = await renewWorkspaceAiReservation(
+          wsId,
+          r2.reservation.reservationId,
+          r2.reservation.ownerToken,
+          { nowMs: nowMs + 4_000 }
+        );
+        assert.equal(afterRelease.renewed, false);
+        if (!afterRelease.renewed) assert.equal(afterRelease.reason, 'already_released');
+
+        // 3. Expired reservation cannot be renewed and increments expiredReservations
+        const r3 = await reserveWorkspaceAiQuota(wsId, 'usr-2', 'trend_detection', {
+          ttlMs: 1_000,
+          nowMs: nowMs + 4_000,
+        });
+        assert.equal(r3.allowed, true);
+        if (!r3.allowed) return;
+        const afterExpire = await renewWorkspaceAiReservation(
+          wsId,
+          r3.reservation.reservationId,
+          r3.reservation.ownerToken,
+          { nowMs: nowMs + 6_000 }
+        );
+        assert.equal(afterExpire.renewed, false);
+        if (!afterExpire.renewed) assert.equal(afterExpire.reason, 'expired');
+
+        const db = await loadDatabase();
+        const summary = getWorkspaceAiUsageSummary(db.workspaces[0], 'usr-2', nowMs + 6_000);
+        assert.equal(summary.expiredReservations, 1);
+      }
+    );
+  });
+
+  it('makes settlement and release idempotent and recovers late settlement after expiry once', async () => {
+    await withTempAiEnv(
+      {
+        AI_DAILY_WORKSPACE_MAX_REQUESTS: '10',
+        AI_DAILY_USER_MAX_REQUESTS: '10',
+        AI_DAILY_WORKSPACE_BUDGET_USD: '5.00',
+      },
+      async (wsId) => {
+        const nowMs = Date.now();
+        const r1 = await reserveWorkspaceAiQuota(wsId, 'usr-1', 'article_analysis', {
+          ttlMs: 5_000,
+          nowMs,
+        });
+        assert.equal(r1.allowed, true);
+        if (!r1.allowed) return;
+
+        // Wrong ownerToken cannot settle and preserves the pending hold
+        const badSettle = await settleWorkspaceAiReservationDetailed(
+          wsId,
+          r1.reservation.reservationId,
+          'usr-1',
+          {
+            inputTokens: 200,
+            outputTokens: 100,
+            totalTokens: 300,
+            estimatedCostUsd: 0.002,
+            estimated: false,
+            operation: 'article_analysis',
+          },
+          nowMs + 500,
+          'invalid-token'
+        );
+        assert.equal(badSettle.ownerMismatch, true);
+        assert.equal(badSettle.summary?.activeReservations, 1);
+
+        // Correct settlement records usage once
+        const firstSettle = await settleWorkspaceAiReservationDetailed(
+          wsId,
+          r1.reservation.reservationId,
+          'usr-1',
+          {
+            inputTokens: 200,
+            outputTokens: 100,
+            totalTokens: 300,
+            estimatedCostUsd: 0.002,
+            estimated: false,
+            operation: 'article_analysis',
+          },
+          nowMs + 600,
+          r1.reservation.ownerToken
+        );
+        assert.ok(firstSettle.summary);
+        assert.equal(firstSettle.duplicate, false);
+
+        // Duplicate settlement is a no-op with zero double counting
+        const dupSettle = await settleWorkspaceAiReservationDetailed(
+          wsId,
+          r1.reservation.reservationId,
+          'usr-1',
+          {
+            inputTokens: 200,
+            outputTokens: 100,
+            totalTokens: 300,
+            estimatedCostUsd: 0.002,
+            estimated: false,
+            operation: 'article_analysis',
+          },
+          nowMs + 700,
+          r1.reservation.ownerToken
+        );
+        assert.ok(dupSettle.summary);
+        assert.equal(dupSettle.duplicate, true);
+
+        // Release after settlement must be a no-op (no failure added)
+        await releaseWorkspaceAiReservation(
+          wsId,
+          r1.reservation.reservationId,
+          {
+            operation: 'article_analysis',
+            ownerToken: r1.reservation.ownerToken,
+            providerInvoked: true,
+            errorCode: 'INTERNAL',
+            costUsd: 0.009,
+            budgetCostUsd: 0.009,
+            costStatus: 'measured',
+          },
+          nowMs + 800
+        );
+
+        // Late settlement after TTL expiry records usage once with recoveredFromExpiry: true
+        const r2 = await reserveWorkspaceAiQuota(wsId, 'usr-2', 'discussion_pack', {
+          ttlMs: 1_000,
+          nowMs: nowMs + 1_000,
+        });
+        assert.equal(r2.allowed, true);
+        if (!r2.allowed) return;
+
+        // Trigger expiry
+        const expCheck = await renewWorkspaceAiReservation(
+          wsId,
+          r2.reservation.reservationId,
+          r2.reservation.ownerToken,
+          { nowMs: nowMs + 3_000 }
+        );
+        assert.equal(expCheck.renewed, false);
+
+        const lateSettle = await settleWorkspaceAiReservationDetailed(
+          wsId,
+          r2.reservation.reservationId,
+          'usr-2',
+          {
+            inputTokens: 500,
+            outputTokens: 300,
+            totalTokens: 800,
+            estimatedCostUsd: 0.004,
+            estimated: false,
+            operation: 'discussion_pack',
+          },
+          nowMs + 3_500,
+          r2.reservation.ownerToken
+        );
+        assert.ok(lateSettle.summary);
+        assert.equal(lateSettle.recoveredFromExpiry, true);
+
+        const lateDup = await settleWorkspaceAiReservationDetailed(
+          wsId,
+          r2.reservation.reservationId,
+          'usr-2',
+          {
+            inputTokens: 500,
+            outputTokens: 300,
+            totalTokens: 800,
+            estimatedCostUsd: 0.004,
+            estimated: false,
+            operation: 'discussion_pack',
+          },
+          nowMs + 3_600,
+          r2.reservation.ownerToken
+        );
+        assert.equal(lateDup.duplicate, true);
+
+        const db = await loadDatabase();
+        const summary = getWorkspaceAiUsageSummary(db.workspaces[0], 'usr-1', nowMs + 3_700);
+        assert.equal(summary.successfulRequests, 2);
+        assert.equal(summary.failedRequests, 0);
+        assert.equal(summary.totalTokens, 1100);
+        assert.equal(summary.estimatedCostUsd, 0.006);
+        assert.equal(summary.expiredReservations, 1);
+      }
+    );
+  });
+});

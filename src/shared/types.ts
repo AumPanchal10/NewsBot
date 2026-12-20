@@ -204,6 +204,7 @@ export interface EmergingTrendItem {
   businessArea: string;
   summary: string;
   whyItMatters: string;
+  suggestedInvestigation?: string;
   timeHorizon: AssessmentTimeHorizon;
   articleCount: number;
   publisherCount: number;
@@ -238,6 +239,64 @@ export interface RuleBasedTrendCluster {
   confidence?: RelevanceConfidence;
   confidenceScore?: number;
   confidenceReason?: string;
+  whatChanged?: string;
+  potentialImplication?: string;
+  suggestedInvestigation?: string;
+}
+
+export type TrendMovementStatus =
+  | 'Rising'
+  | 'Stable'
+  | 'Declining'
+  | 'New'
+  | 'Single-source';
+
+export interface WeeklyTrendMovementRow {
+  clusterId: string;
+  title: string;
+  area: IndustryRelevanceArea;
+  previousCount: number;
+  currentCount: number;
+  previousPublisherCount: number;
+  currentPublisherCount: number;
+  previousPublishers: string[];
+  currentPublishers: string[];
+  delta: number;
+  movement: TrendMovementStatus;
+  diversityNote: string;
+}
+
+export interface WeeklyTrendMovementReport {
+  windowDays: number;
+  previousWindowStart: string;
+  previousWindowEnd: string;
+  currentWindowStart: string;
+  currentWindowEnd: string;
+  previousWindowArticles: number;
+  currentWindowArticles: number;
+  hasPreviousBaseline: boolean;
+  rows: WeeklyTrendMovementRow[];
+}
+
+export type TechnologyWatchlistTopicId =
+  | 'generative-video'
+  | 'ai-dubbing-localization'
+  | 'virtual-production'
+  | 'ai-content-discovery'
+  | 'ctv-advertising'
+  | 'ai-agents-production'
+  | 'cloud-rendering-infra';
+
+export interface TechnologyWatchlistTopic {
+  id: TechnologyWatchlistTopicId;
+  label: string;
+  description: string;
+  keywords: string[];
+}
+
+export interface WatchlistMatchGroup {
+  topic: TechnologyWatchlistTopic;
+  articles: ArticleRecord[];
 }
 
 export interface DiscussionPackDevelopment {
@@ -333,9 +392,14 @@ export interface AiUsageSummary {
   dateKey: string;
   requestsToday: number;
   successfulRequests?: number;
+  failedRequests?: number;
+  /** successfulRequests + failedRequests (excludes pre-provider rejections and pre-dispatch cancellations). */
+  totalAttempts?: number;
   maxDailyRequests: number;
   userRequestsToday: number;
   userFailedRequests?: number;
+  userTotalAttempts?: number;
+  userActiveReservations?: number;
   maxDailyUserRequests: number;
   inputTokens: number;
   outputTokens: number;
@@ -350,9 +414,11 @@ export interface AiUsageSummary {
   dailyBudgetUsd: number;
   tokensEstimated: boolean;
   budgetExceeded: boolean;
-  failedRequests?: number;
   timedOutRequests?: number;
   reservedRequests?: number;
+  activeReservations?: number;
+  expiredReservations?: number;
+  preProviderRejections?: number;
   reservedCostUsd?: number;
   byOperation?: Partial<Record<AiOperationType, AiOperationUsageSummary>>;
   errorCounts?: Record<string, number>;
@@ -434,6 +500,7 @@ export interface AppSettings {
   regions: RegionCode[];
   language: string;
   enabledCategories: PrimaryCategory[];
+  watchedTopics?: TechnologyWatchlistTopicId[];
   noNewsBehavior: NoNewsBehavior;
   archiveRetentionDays: number;
   spreadsheetId: string;
@@ -496,6 +563,11 @@ export interface DigestPayload {
   totalNewArticles: number;
   sourcesCoveredCount: number;
   topDevelopments: ArticleRecord[];
+  watchlistSection?: {
+    watchedTopics: TechnologyWatchlistTopic[];
+    matches: WatchlistMatchGroup[];
+    totalMatches: number;
+  };
   sections: DigestSection[];
   discussionTopics: DiscussionTopic[];
   subject: string;

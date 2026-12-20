@@ -15,6 +15,7 @@ import type {
   ServerEmailCapabilities,
   SourceGroupCode,
   SourceRecord,
+  TechnologyWatchlistTopicId,
   WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
   WorkspaceMemberView,
@@ -285,6 +286,12 @@ export const api = {
     requestJson<AppSettings>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(partial),
+    }),
+
+  updateWatchlist: (watchedTopics: TechnologyWatchlistTopicId[]) =>
+    requestJson<{ watchedTopics: TechnologyWatchlistTopicId[] }>('/api/watchlist', {
+      method: 'PATCH',
+      body: JSON.stringify({ watchedTopics }),
     }),
 
   previewDigest: () => requestJson<DigestPayload>('/api/digest/preview'),

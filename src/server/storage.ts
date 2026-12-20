@@ -53,6 +53,8 @@ export interface DailyAiUsageUserRecord {
   timedOutRequests?: number;
   unknownCostRequests?: number;
   zeroCostRequests?: number;
+  expiredReservations?: number;
+  preProviderRejections?: number;
   inputTokens?: number;
   outputTokens?: number;
   totalTokens: number;
@@ -77,11 +79,21 @@ export interface DailyAiUsageOperationRecord {
 
 export interface AiReservationRecord {
   reservationId: string;
+  ownerToken: string;
   userId: string;
   operation: AiOperationType;
   reservedCostUsd: number;
   createdAtMs: number;
   expiresAtMs: number;
+  renewalCount?: number;
+  lastRenewedAtMs?: number;
+}
+
+export interface AiReservationOutcomeRecord {
+  reservationId: string;
+  status: 'settled' | 'released' | 'expired';
+  atMs: number;
+  userId?: string;
 }
 
 export interface DailyAiUsageRecord {
@@ -96,10 +108,13 @@ export interface DailyAiUsageRecord {
   failedTokens?: number;
   unknownCostRequests?: number;
   zeroCostRequests?: number;
+  expiredReservations?: number;
+  preProviderRejections?: number;
   tokensEstimated: boolean;
   failedRequests?: number;
   timedOutRequests?: number;
   pendingReservations?: AiReservationRecord[];
+  reservationOutcomes?: AiReservationOutcomeRecord[];
   byOperation?: Partial<Record<AiOperationType, DailyAiUsageOperationRecord>>;
   errorCounts?: Record<string, number>;
   recentFailures?: AiFailureRecord[];
@@ -110,6 +125,9 @@ export interface DailyAiUsageRecord {
 export interface AiFailureAccountingInput {
   operation: AiOperationType;
   userId?: string;
+  ownerToken?: string;
+  /** Whether the request actually reached the AI provider before failing/cancelling. */
+  providerInvoked?: boolean;
   timedOut?: boolean;
   cancelled?: boolean;
   errorCode?: string;
@@ -390,7 +408,7 @@ function pruneEphemeralRecords(db: PersistentDatabase, nowMs = Date.now()): void
       ws.aiUsage = ws.aiUsage.filter((u) => u.dateKey >= aiUsageCutoff).slice(-31);
       for (const rec of ws.aiUsage) {
         if (Array.isArray(rec.pendingReservations) && rec.pendingReservations.length > 0) {
-          rec.pendingReservations = rec.pendingReservations.filter((r) => r.expiresAtMs > nowMs);
+          expireStaleReservations(rec, nowMs);
         }
       }
     }
@@ -953,16 +971,20 @@ export function getWorkspaceAiUsageSummary(
   const activeReservations = (record?.pendingReservations || []).filter(
     (r) => r.expiresAtMs > nowMs
   );
-  const userActiveReservations = userId
+  const userActiveReservationsList = userId
     ? activeReservations.filter((r) => r.userId === userId)
     : [];
   const reservedRequests = activeReservations.length;
+  const userActiveReservations = userActiveReservationsList.length;
   const reservedCostUsd = Number(
     activeReservations.reduce((sum, r) => sum + Math.max(0, r.reservedCostUsd || 0), 0).toFixed(6)
   );
-  const requestsToday = record?.requests || 0;
-  const userRequestsToday = userBucket?.requests || 0;
+  const successfulRequests = record?.requests || 0;
+  const failedRequests = record?.failedRequests || 0;
+  const totalAttempts = successfulRequests + failedRequests;
+  const userSuccessfulRequests = userBucket?.requests || 0;
   const userFailedRequests = userBucket?.failedRequests || 0;
+  const userTotalAttempts = userSuccessfulRequests + userFailedRequests;
   const estimatedCostUsd = Number((record?.estimatedCostUsd || 0).toFixed(6));
   const failedCostUsd = Number((record?.failedCostUsd || 0).toFixed(6));
   const successfulCostUsd = Number(
@@ -970,6 +992,8 @@ export function getWorkspaceAiUsageSummary(
   );
   const unknownCostRequests = record?.unknownCostRequests || 0;
   const zeroCostRequests = record?.zeroCostRequests || 0;
+  const expiredReservations = record?.expiredReservations || 0;
+  const preProviderRejections = record?.preProviderRejections || 0;
   const costStatus: AiCostStatus =
     unknownCostRequests > 0
       ? 'unknown'
@@ -978,8 +1002,8 @@ export function getWorkspaceAiUsageSummary(
         : estimatedCostUsd === 0
           ? 'zero'
           : 'measured';
-  const effectiveRequests = requestsToday + reservedRequests;
-  const effectiveUserRequests = userRequestsToday + userActiveReservations.length;
+  const effectiveRequests = totalAttempts + reservedRequests;
+  const effectiveUserRequests = userTotalAttempts + userActiveReservations;
   const effectiveCostUsd = Number((estimatedCostUsd + reservedCostUsd).toFixed(6));
   const budgetExceeded =
     effectiveRequests >= limits.maxDailyRequests ||
@@ -1014,11 +1038,15 @@ export function getWorkspaceAiUsageSummary(
 
   return {
     dateKey,
-    requestsToday,
-    successfulRequests: requestsToday,
+    requestsToday: successfulRequests,
+    successfulRequests,
+    failedRequests,
+    totalAttempts,
     maxDailyRequests: limits.maxDailyRequests,
-    userRequestsToday,
+    userRequestsToday: userSuccessfulRequests,
     userFailedRequests,
+    userTotalAttempts,
+    userActiveReservations,
     maxDailyUserRequests: limits.maxDailyUserRequests,
     inputTokens: record?.inputTokens || 0,
     outputTokens: record?.outputTokens || 0,
@@ -1033,9 +1061,11 @@ export function getWorkspaceAiUsageSummary(
     dailyBudgetUsd: limits.dailyBudgetUsd,
     tokensEstimated: Boolean(record?.tokensEstimated),
     budgetExceeded,
-    failedRequests: record?.failedRequests || 0,
     timedOutRequests: record?.timedOutRequests || 0,
     reservedRequests,
+    activeReservations: reservedRequests,
+    expiredReservations,
+    preProviderRejections,
     reservedCostUsd,
     byOperation,
     errorCounts: record?.errorCounts ? { ...record.errorCounts } : {},
@@ -1270,7 +1300,8 @@ function applyFailureToRecord(
   const storedCostUsd: number | null =
     costStatus === 'unknown' ? null : explicitCost !== undefined ? explicitCost : budgetCostUsd;
 
-  const countAsFailure = !failure.cancelled;
+  const countAsProviderAttempt = shouldCountAsProviderAttempt(failure, costStatus, budgetCostUsd);
+  const countAsFailure = countAsProviderAttempt;
   const tokensIn = rawIn ?? 0;
   const tokensOut = rawOut ?? 0;
   const tokensTotal = rawTotal ?? 0;
@@ -1282,6 +1313,8 @@ function applyFailureToRecord(
     }
     if (!record.errorCounts) record.errorCounts = {};
     record.errorCounts[errorCode] = (record.errorCounts[errorCode] || 0) + 1;
+  } else if (!failure.cancelled) {
+    record.preProviderRejections = (record.preProviderRejections || 0) + 1;
   }
 
   record.inputTokens += tokensIn;
@@ -1327,6 +1360,8 @@ function applyFailureToRecord(
       if (timedOut) {
         userRec.timedOutRequests = (userRec.timedOutRequests || 0) + 1;
       }
+    } else if (!failure.cancelled) {
+      userRec.preProviderRejections = (userRec.preProviderRejections || 0) + 1;
     }
     userRec.inputTokens = (userRec.inputTokens || 0) + tokensIn;
     userRec.outputTokens = (userRec.outputTokens || 0) + tokensOut;
@@ -1360,6 +1395,104 @@ function applyFailureToRecord(
   }
 }
 
+const MAX_RESERVATION_OUTCOMES = 500;
+const PRE_PROVIDER_ERROR_CODES = new Set(['NOT_CONFIGURED', 'INVALID_INPUT', 'UNAUTHORIZED']);
+
+function recordReservationOutcome(
+  record: DailyAiUsageRecord,
+  reservationId: string,
+  status: AiReservationOutcomeRecord['status'],
+  atMs: number,
+  userId?: string
+): void {
+  if (!Array.isArray(record.reservationOutcomes)) {
+    record.reservationOutcomes = [];
+  }
+  const existing = record.reservationOutcomes.find((o) => o.reservationId === reservationId);
+  if (existing) {
+    existing.status = status;
+    existing.atMs = atMs;
+    if (userId) existing.userId = userId;
+    return;
+  }
+  record.reservationOutcomes.push({
+    reservationId,
+    status,
+    atMs,
+    ...(userId ? { userId } : {}),
+  });
+  if (record.reservationOutcomes.length > MAX_RESERVATION_OUTCOMES) {
+    record.reservationOutcomes = record.reservationOutcomes.slice(-MAX_RESERVATION_OUTCOMES);
+  }
+}
+
+function findReservationOutcomeAcrossDays(
+  ws: WorkspaceRecord,
+  reservationId: string
+): { record: DailyAiUsageRecord; outcome: AiReservationOutcomeRecord } | null {
+  for (const rec of ws.aiUsage || []) {
+    const found = (rec.reservationOutcomes || []).find((o) => o.reservationId === reservationId);
+    if (found) return { record: rec, outcome: found };
+  }
+  return null;
+}
+
+function expireStaleReservations(
+  record: DailyAiUsageRecord,
+  nowMs: number,
+  skipReservationId?: string
+): number {
+  if (!Array.isArray(record.pendingReservations) || record.pendingReservations.length === 0) {
+    return 0;
+  }
+  let expiredCount = 0;
+  const kept: AiReservationRecord[] = [];
+  for (const resv of record.pendingReservations) {
+    if (resv.expiresAtMs <= nowMs && resv.reservationId !== skipReservationId) {
+      expiredCount += 1;
+      record.expiredReservations = (record.expiredReservations || 0) + 1;
+      if (record.byUser && record.byUser[resv.userId]) {
+        record.byUser[resv.userId].expiredReservations =
+          (record.byUser[resv.userId].expiredReservations || 0) + 1;
+      } else if (resv.userId) {
+        const userRec = getOrCreateUserUsageRecord(record, resv.userId);
+        userRec.expiredReservations = (userRec.expiredReservations || 0) + 1;
+      }
+      recordReservationOutcome(record, resv.reservationId, 'expired', nowMs, resv.userId);
+    } else {
+      kept.push(resv);
+    }
+  }
+  record.pendingReservations = kept;
+  if (expiredCount > 0) {
+    record.updatedAt = new Date(nowMs).toISOString();
+  }
+  return expiredCount;
+}
+
+function shouldCountAsProviderAttempt(
+  failure: AiFailureAccountingInput,
+  costStatus: AiCostStatus,
+  budgetCostUsd: number
+): boolean {
+  if (typeof failure.providerInvoked === 'boolean') {
+    return failure.providerInvoked;
+  }
+  const code = String(failure.errorCode || '').trim().toUpperCase();
+  if (PRE_PROVIDER_ERROR_CODES.has(code)) {
+    return false;
+  }
+  if (failure.cancelled) {
+    return (
+      costStatus === 'unknown' ||
+      costStatus === 'measured' ||
+      costStatus === 'estimated' ||
+      budgetCostUsd > 0
+    );
+  }
+  return true;
+}
+
 function removeReservationAcrossDays(
   ws: WorkspaceRecord,
   reservationId: string,
@@ -1367,9 +1500,7 @@ function removeReservationAcrossDays(
 ): { record: DailyAiUsageRecord; removed: AiReservationRecord } | null {
   for (const rec of ws.aiUsage || []) {
     if (!Array.isArray(rec.pendingReservations)) continue;
-    rec.pendingReservations = rec.pendingReservations.filter(
-      (r) => r.expiresAtMs > nowMs || r.reservationId === reservationId
-    );
+    expireStaleReservations(rec, nowMs, reservationId);
     const idx = rec.pendingReservations.findIndex((r) => r.reservationId === reservationId);
     if (idx !== -1) {
       const [removed] = rec.pendingReservations.splice(idx, 1);
@@ -1384,28 +1515,23 @@ export function checkWorkspaceAiQuota(
   userId: string,
   nowMs = Date.now()
 ): { allowed: boolean; reason?: string; summary: AiUsageSummary } {
-  const dateKey = getUtcDateKey(nowMs);
-  const record = (workspace.aiUsage || []).find((u) => u.dateKey === dateKey);
-  const activeReservations = (record?.pendingReservations || []).filter(
-    (r) => r.expiresAtMs > nowMs
-  );
-  const userActiveCount = activeReservations.filter((r) => r.userId === userId).length;
   const summary = getWorkspaceAiUsageSummary(workspace, userId, nowMs);
-  const effectiveRequests = summary.requestsToday + (summary.reservedRequests || 0);
-  const effectiveUserRequests = summary.userRequestsToday + userActiveCount;
+  const effectiveRequests = (summary.totalAttempts ?? summary.requestsToday) + (summary.activeReservations ?? summary.reservedRequests ?? 0);
+  const effectiveUserRequests =
+    (summary.userTotalAttempts ?? summary.userRequestsToday) + (summary.userActiveReservations ?? 0);
   const effectiveCost = Number((summary.estimatedCostUsd + (summary.reservedCostUsd || 0)).toFixed(6));
 
   if (effectiveRequests >= summary.maxDailyRequests) {
     return {
       allowed: false,
-      reason: `Daily workspace AI limit reached (${effectiveRequests}/${summary.maxDailyRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
+      reason: `Daily workspace AI limit reached (${effectiveRequests}/${summary.maxDailyRequests} attempts including failures and active runs). Resets at 00:00 UTC.`,
       summary,
     };
   }
   if (effectiveUserRequests >= summary.maxDailyUserRequests) {
     return {
       allowed: false,
-      reason: `Your daily AI analysis limit has been reached (${effectiveUserRequests}/${summary.maxDailyUserRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
+      reason: `Your daily AI analysis limit has been reached (${effectiveUserRequests}/${summary.maxDailyUserRequests} attempts including failures and active runs). Resets at 00:00 UTC.`,
       summary,
     };
   }
@@ -1423,6 +1549,8 @@ export function checkWorkspaceAiQuota(
  * Atomically reserves one AI request slot and an estimated maximum USD cost
  * inside mutateDatabase() so concurrent requests for different articles cannot
  * independently pass the same quota check and exceed shared workspace budgets.
+ *
+ * Daily request quota enforces: successfulRequests + failedRequests + activeReservations.
  */
 export async function reserveWorkspaceAiQuota(
   workspaceId: string,
@@ -1459,19 +1587,19 @@ export async function reserveWorkspaceAiQuota(
     }
 
     const record = getOrCreateDailyAiRecord(ws, dateKey, nowIso);
-    record.pendingReservations = (record.pendingReservations || []).filter(
-      (r) => r.expiresAtMs > nowMs
-    );
+    expireStaleReservations(record, nowMs);
 
-    const active = record.pendingReservations;
+    const active = record.pendingReservations || [];
     const activeUserCount = active.filter((r) => r.userId === userId).length;
     const activeReservedCost = Number(
       active.reduce((sum, r) => sum + Math.max(0, r.reservedCostUsd || 0), 0).toFixed(6)
     );
-    const userBucketRequests = record.byUser?.[userId]?.requests || 0;
+    const totalAttempts = record.requests + (record.failedRequests || 0);
+    const userRec = record.byUser?.[userId];
+    const userTotalAttempts = (userRec?.requests || 0) + (userRec?.failedRequests || 0);
 
-    const effectiveRequests = record.requests + active.length;
-    const effectiveUserRequests = userBucketRequests + activeUserCount;
+    const effectiveRequests = totalAttempts + active.length;
+    const effectiveUserRequests = userTotalAttempts + activeUserCount;
     const projectedCost = Number(
       (record.estimatedCostUsd + activeReservedCost + reservedCostUsd).toFixed(6)
     );
@@ -1479,7 +1607,7 @@ export async function reserveWorkspaceAiQuota(
     if (effectiveRequests + 1 > limits.maxDailyRequests) {
       return {
         allowed: false as const,
-        reason: `Daily workspace AI limit reached (${effectiveRequests}/${limits.maxDailyRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
+        reason: `Daily workspace AI limit reached (${effectiveRequests}/${limits.maxDailyRequests} attempts including failures and active runs). Resets at 00:00 UTC.`,
         summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
       };
     }
@@ -1487,7 +1615,7 @@ export async function reserveWorkspaceAiQuota(
     if (effectiveUserRequests + 1 > limits.maxDailyUserRequests) {
       return {
         allowed: false as const,
-        reason: `Your daily AI analysis limit has been reached (${effectiveUserRequests}/${limits.maxDailyUserRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
+        reason: `Your daily AI analysis limit has been reached (${effectiveUserRequests}/${limits.maxDailyUserRequests} attempts including failures and active runs). Resets at 00:00 UTC.`,
         summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
       };
     }
@@ -1503,13 +1631,18 @@ export async function reserveWorkspaceAiQuota(
 
     const reservation: AiReservationRecord = {
       reservationId: `AIR-${nowMs.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+      ownerToken: crypto.randomBytes(12).toString('hex'),
       userId,
       operation,
       reservedCostUsd,
       createdAtMs: nowMs,
       expiresAtMs: nowMs + ttlMs,
+      renewalCount: 0,
     };
 
+    if (!Array.isArray(record.pendingReservations)) {
+      record.pendingReservations = [];
+    }
     record.pendingReservations.push(reservation);
     record.updatedAt = nowIso;
 
@@ -1522,9 +1655,184 @@ export async function reserveWorkspaceAiQuota(
 }
 
 /**
- * Reconciles a previously reserved AI quota hold against actual usage returned
- * by Gemini, releasing any difference between the reserved max cost and actual cost.
+ * Heartbeat renewal for a long-running AI reservation. Renews ONLY when the
+ * reservation is still pending, unexpired, and owned by the caller's ownerToken.
+ * Settled, released, or expired reservations cannot be renewed.
  */
+export async function renewWorkspaceAiReservation(
+  workspaceId: string,
+  reservationId: string,
+  ownerToken: string,
+  options?: { ttlMs?: number; nowMs?: number }
+): Promise<
+  | { renewed: true; reservation: AiReservationRecord }
+  | {
+      renewed: false;
+      reason:
+        | 'workspace_not_found'
+        | 'already_settled'
+        | 'already_released'
+        | 'expired'
+        | 'owner_mismatch'
+        | 'not_found';
+    }
+> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const ttlMs =
+    typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+      ? Math.floor(options.ttlMs)
+      : AI_RESERVATION_TTL_MS;
+
+  return mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) {
+      return { renewed: false as const, reason: 'workspace_not_found' as const };
+    }
+
+    const priorOutcome = findReservationOutcomeAcrossDays(ws, reservationId);
+    if (priorOutcome) {
+      if (priorOutcome.outcome.status === 'settled') {
+        return { renewed: false as const, reason: 'already_settled' as const };
+      }
+      if (priorOutcome.outcome.status === 'released') {
+        return { renewed: false as const, reason: 'already_released' as const };
+      }
+      return { renewed: false as const, reason: 'expired' as const };
+    }
+
+    for (const rec of ws.aiUsage || []) {
+      const target = (rec.pendingReservations || []).find(
+        (r) => r.reservationId === reservationId
+      );
+      if (!target) continue;
+
+      if (target.expiresAtMs <= nowMs) {
+        expireStaleReservations(rec, nowMs);
+        return { renewed: false as const, reason: 'expired' as const };
+      }
+
+      if (!ownerToken || target.ownerToken !== ownerToken) {
+        return { renewed: false as const, reason: 'owner_mismatch' as const };
+      }
+
+      target.expiresAtMs = nowMs + ttlMs;
+      target.renewalCount = (target.renewalCount || 0) + 1;
+      target.lastRenewedAtMs = nowMs;
+      rec.updatedAt = new Date(nowMs).toISOString();
+
+      return { renewed: true as const, reservation: { ...target } };
+    }
+
+    return { renewed: false as const, reason: 'not_found' as const };
+  });
+}
+
+/**
+ * Idempotently reconciles a previously reserved AI quota hold against actual
+ * usage returned by Gemini. Re-settling an already-settled or released
+ * reservation is a safe no-op that never double-counts requests, tokens, or cost.
+ */
+export async function settleWorkspaceAiReservationDetailed(
+  workspaceId: string,
+  reservationId: string,
+  userId: string,
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    estimated: boolean;
+    costStatus?: AiCostStatus;
+    operation?: AiOperationType;
+    durationMs?: number;
+  },
+  nowMs = Date.now(),
+  ownerToken?: string
+): Promise<{
+  summary: AiUsageSummary | null;
+  duplicate: boolean;
+  ignoredReleased: boolean;
+  ownerMismatch: boolean;
+  recoveredFromExpiry: boolean;
+}> {
+  const nowIso = new Date(nowMs).toISOString();
+
+  return mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) {
+      return {
+        summary: null,
+        duplicate: false,
+        ignoredReleased: false,
+        ownerMismatch: false,
+        recoveredFromExpiry: false,
+      };
+    }
+
+    const priorOutcome = findReservationOutcomeAcrossDays(ws, reservationId);
+    if (priorOutcome?.outcome.status === 'settled') {
+      return {
+        summary: getWorkspaceAiUsageSummary(ws, userId, priorOutcome.outcome.atMs || nowMs),
+        duplicate: true,
+        ignoredReleased: false,
+        ownerMismatch: false,
+        recoveredFromExpiry: false,
+      };
+    }
+    if (priorOutcome?.outcome.status === 'released') {
+      return {
+        summary: getWorkspaceAiUsageSummary(ws, userId, priorOutcome.outcome.atMs || nowMs),
+        duplicate: false,
+        ignoredReleased: true,
+        ownerMismatch: false,
+        recoveredFromExpiry: false,
+      };
+    }
+
+    const match = removeReservationAcrossDays(ws, reservationId, nowMs);
+    if (match && ownerToken && match.removed.ownerToken !== ownerToken) {
+      // Restore reservation since caller does not own it
+      if (!Array.isArray(match.record.pendingReservations)) {
+        match.record.pendingReservations = [];
+      }
+      match.record.pendingReservations.push(match.removed);
+      return {
+        summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
+        duplicate: false,
+        ignoredReleased: false,
+        ownerMismatch: true,
+        recoveredFromExpiry: false,
+      };
+    }
+
+    const recoveredFromExpiry = Boolean(priorOutcome?.outcome.status === 'expired');
+    const targetRecord = match
+      ? match.record
+      : priorOutcome
+        ? priorOutcome.record
+        : getOrCreateDailyAiRecord(ws, getUtcDateKey(nowMs), nowIso);
+
+    applyUsageToRecord(
+      targetRecord,
+      userId,
+      {
+        ...usage,
+        operation: usage.operation ?? match?.removed.operation,
+      },
+      nowIso
+    );
+    recordReservationOutcome(targetRecord, reservationId, 'settled', nowMs, userId);
+
+    return {
+      summary: getWorkspaceAiUsageSummary(ws, userId, match?.removed.createdAtMs ?? nowMs),
+      duplicate: false,
+      ignoredReleased: false,
+      ownerMismatch: false,
+      recoveredFromExpiry,
+    };
+  });
+}
+
 export async function settleWorkspaceAiReservation(
   workspaceId: string,
   reservationId: string,
@@ -1539,35 +1847,25 @@ export async function settleWorkspaceAiReservation(
     operation?: AiOperationType;
     durationMs?: number;
   },
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  ownerToken?: string
 ): Promise<AiUsageSummary | null> {
-  const nowIso = new Date(nowMs).toISOString();
-
-  return mutateDatabase((db) => {
-    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
-    if (!ws) return null;
-
-    const match = removeReservationAcrossDays(ws, reservationId, nowMs);
-    const targetDateKey = match ? match.record.dateKey : getUtcDateKey(nowMs);
-    const record = match ? match.record : getOrCreateDailyAiRecord(ws, targetDateKey, nowIso);
-
-    applyUsageToRecord(
-      record,
-      userId,
-      {
-        ...usage,
-        operation: usage.operation ?? match?.removed.operation,
-      },
-      nowIso
-    );
-
-    return getWorkspaceAiUsageSummary(ws, userId, match?.removed.createdAtMs ?? nowMs);
-  });
+  const result = await settleWorkspaceAiReservationDetailed(
+    workspaceId,
+    reservationId,
+    userId,
+    usage,
+    nowMs,
+    ownerToken
+  );
+  return result.summary;
 }
 
 /**
- * Releases an unused AI quota reservation when a request fails, times out, or is
- * cancelled, optionally recording failure/timeout telemetry counters.
+ * Idempotently releases an unused AI quota reservation when a request fails,
+ * times out, or is cancelled. Provider-invoked failures/cancellations count
+ * toward failedRequests and totalAttempts (consuming daily quota), while
+ * pre-provider rejections/cancellations do not.
  */
 export async function releaseWorkspaceAiReservation(
   workspaceId: string,
@@ -1581,30 +1879,69 @@ export async function releaseWorkspaceAiReservation(
     const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
     if (!ws) return;
 
+    const priorOutcome = findReservationOutcomeAcrossDays(ws, reservationId);
+    if (
+      priorOutcome?.outcome.status === 'settled' ||
+      priorOutcome?.outcome.status === 'released'
+    ) {
+      return;
+    }
+
     const match = removeReservationAcrossDays(ws, reservationId, nowMs);
-    const shouldRecordCost =
+    if (match && failure?.ownerToken && match.removed.ownerToken !== failure.ownerToken) {
+      if (!Array.isArray(match.record.pendingReservations)) {
+        match.record.pendingReservations = [];
+      }
+      match.record.pendingReservations.push(match.removed);
+      return;
+    }
+
+    const hasBillableSignal =
       Boolean(failure) &&
-      (!failure?.cancelled ||
-        failure.costStatus === 'unknown' ||
-        failure.costStatus === 'measured' ||
-        failure.costStatus === 'estimated' ||
-        (typeof failure.budgetCostUsd === 'number' && failure.budgetCostUsd > 0) ||
-        (typeof failure.costUsd === 'number' && failure.costUsd > 0));
+      (failure?.costStatus === 'unknown' ||
+        failure?.costStatus === 'measured' ||
+        failure?.costStatus === 'estimated' ||
+        (typeof failure?.budgetCostUsd === 'number' && failure.budgetCostUsd > 0) ||
+        (typeof failure?.costUsd === 'number' && failure.costUsd > 0));
+    const inferredInvoked = failure
+      ? typeof failure.providerInvoked === 'boolean'
+        ? failure.providerInvoked
+        : !PRE_PROVIDER_ERROR_CODES.has(String(failure.errorCode || '').toUpperCase()) &&
+          (!failure.cancelled || hasBillableSignal)
+      : false;
+
+    const shouldRecordFailure = Boolean(failure) && (inferredInvoked || hasBillableSignal || !failure?.cancelled);
 
     const targetRecord = match
       ? match.record
-      : shouldRecordCost
-        ? getOrCreateDailyAiRecord(ws, getUtcDateKey(nowMs), nowIso)
-        : null;
+      : priorOutcome
+        ? priorOutcome.record
+        : shouldRecordFailure
+          ? getOrCreateDailyAiRecord(ws, getUtcDateKey(nowMs), nowIso)
+          : null;
 
-    if (targetRecord && failure && shouldRecordCost) {
-      const attributedFailure: AiFailureAccountingInput = {
-        ...failure,
-        userId: failure.userId ?? match?.removed.userId,
-      };
-      applyFailureToRecord(targetRecord, attributedFailure, nowIso, match?.removed.reservedCostUsd ?? 0);
-    } else if (match) {
-      match.record.updatedAt = nowIso;
+    if (targetRecord) {
+      recordReservationOutcome(
+        targetRecord,
+        reservationId,
+        'released',
+        nowMs,
+        failure?.userId ?? match?.removed.userId
+      );
+      if (failure && shouldRecordFailure) {
+        const attributedFailure: AiFailureAccountingInput = {
+          ...failure,
+          userId: failure.userId ?? match?.removed.userId,
+        };
+        applyFailureToRecord(
+          targetRecord,
+          attributedFailure,
+          nowIso,
+          match?.removed.reservedCostUsd ?? 0
+        );
+      } else {
+        targetRecord.updatedAt = nowIso;
+      }
     }
   });
 }

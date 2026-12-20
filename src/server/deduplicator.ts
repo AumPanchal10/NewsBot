@@ -64,9 +64,9 @@ export function canonicalizeUrl(rawUrl: string): string {
     }
     const normalizedPath = parsed.pathname.replace(/\/+$/, '') || '/';
     parsed.pathname = normalizedPath;
-    return parsed.toString().toLowerCase();
+    return parsed.toString();
   } catch {
-    return rawUrl.trim().toLowerCase();
+    return rawUrl.trim();
   }
 }
 
@@ -238,7 +238,8 @@ export function deduplicateArticles(
   // Bound deduplication window to recent 600 archive items for performance.
   // Clone existing items lazily before mutation so callers' caches stay pure.
   const recentArchive = existingArchive.slice(0, 600);
-  const urlMap = new Map<string, IndexedArticle>();
+  const existingCanonicalUrls = new Set<string>();
+  const acceptedCanonicalUrls = new Set<string>();
   const indexedArchive: IndexedArticle[] = [];
   const updatedExistingMap = new Map<string, ArticleRecord>();
 
@@ -260,7 +261,7 @@ export function deduplicateArticles(
 
   for (const item of recentArchive) {
     const entry = buildIndexEntry(item, true);
-    urlMap.set(entry.canonUrl, entry);
+    existingCanonicalUrls.add(entry.canonUrl);
     indexedArchive.push(entry);
   }
 
@@ -275,16 +276,27 @@ export function deduplicateArticles(
   });
 
   for (const rawCandidate of orderedIncoming) {
+    // 1. Canonicalize URL first before expensive similarity analysis
+    const candCanonUrl = canonicalizeUrl(rawCandidate.articleUrl);
+
+    // 2. Check against existing archive canonical URLs
+    if (existingCanonicalUrls.has(candCanonUrl)) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+
+    // 3. Check against canonical URLs already accepted in this collection run
+    if (acceptedCanonicalUrls.has(candCanonUrl)) {
+      duplicatesRemoved += 1;
+      continue;
+    }
+
+    // 4. Only now run headline/content similarity analysis
     const candidate: ArticleRecord = {
       ...rawCandidate,
       relatedCoverage: [...(rawCandidate.relatedCoverage || [])],
     };
     const candEntry = buildIndexEntry(candidate, false);
-
-    if (urlMap.has(candEntry.canonUrl)) {
-      duplicatesRemoved += 1;
-      continue;
-    }
 
     let duplicateTarget: IndexedArticle | null = null;
     const relatedTargets: IndexedArticle[] = [];
@@ -322,7 +334,7 @@ export function deduplicateArticles(
       }
     }
 
-    urlMap.set(candEntry.canonUrl, candEntry);
+    acceptedCanonicalUrls.add(candCanonUrl);
     accepted.push(candidate);
     acceptedIndexed.push(candEntry);
   }

@@ -1,21 +1,41 @@
 import React, { useMemo, useState } from 'react';
-import { ChevronDown, ChevronUp, ExternalLink, Layers, Loader2, Sparkles } from 'lucide-react';
+import {
+  Bell,
+  ChevronDown,
+  ChevronRight,
+  ChevronUp,
+  ExternalLink,
+  Layers,
+  Loader2,
+  Minus,
+  Sparkles,
+  TrendingDown,
+  TrendingUp,
+} from 'lucide-react';
 import { api } from '../lib/api';
 import { ExecutiveDiscussionPackCard } from './ExecutiveDiscussionPackCard';
+import { TrendDetailModal, type SelectedTrendView } from './TrendDetailModal';
 import {
   computeIndustryRelevance,
   computeIntelligenceScore,
+  computeWeeklyTrendMovement,
   detectRuleBasedTrends,
   getParamountFocusDimensions,
+  getTrendDecisionGuidance,
   PARAMOUNT_RELEVANCE_DISCLAIMER,
 } from '../shared/industryRelevance';
+import { groupWatchlistMatches } from '../shared/watchlist';
 import type {
   AiUsageSummary,
   AppSettings,
+  ArticleAiAnalysis,
   ArticleRecord,
+  EmergingTrendItem,
   EmergingTrendReport,
   ExecutionLog,
   ExecutiveDiscussionPack,
+  IndustryRelevanceArea,
+  RuleBasedTrendCluster,
   SourceRecord,
   WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
@@ -73,11 +93,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
   const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
   const [showDetails, setShowDetails] = useState(false);
+  const [selectedTrend, setSelectedTrend] = useState<SelectedTrendView | null>(null);
+  const [localAnalyses, setLocalAnalyses] = useState<Record<string, ArticleAiAnalysis>>({});
 
   const activeBriefing = latestLocalBriefing || weeklyBriefings[0] || null;
   const activeTrendReport = latestLocalTrendReport || trendReports[0] || null;
   const activePack = latestLocalPack || discussionPacks[0] || null;
   const effectiveUsage = localAiUsage || aiUsage;
+
+  const archiveWithLocalAnalyses = useMemo(() => {
+    const keys = Object.keys(localAnalyses);
+    if (keys.length === 0) return archive;
+    return archive.map((a) =>
+      localAnalyses[a.articleId] ? { ...a, aiAnalysis: localAnalyses[a.articleId] } : a
+    );
+  }, [archive, localAnalyses]);
 
   const ruleBasedClusters = useMemo(() => {
     const sevenDaysAgoMs = Date.now() - 7 * 24 * 3600 * 1000;
@@ -86,8 +116,77 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
     });
     const pool = recent.length >= 6 ? recent : archive.slice(0, 60);
-    return detectRuleBasedTrends(pool, { minArticles: 2, maxClusters: 4, maxPerCluster: 3 });
+    return detectRuleBasedTrends(pool, { minArticles: 2, maxClusters: 4, maxPerCluster: 5 });
   }, [archive]);
+
+  const weeklyMovement = useMemo(
+    () => computeWeeklyTrendMovement(archive, { windowDays: 7, maxRows: 6 }),
+    [archive]
+  );
+
+  const watchlistMatchGroups = useMemo(() => {
+    const watched = settings.watchedTopics || [];
+    if (watched.length === 0) return [];
+    const sevenDaysAgoMs = Date.now() - 7 * 24 * 3600 * 1000;
+    const recent = archive.filter((a) => {
+      const pub = Date.parse(a.publicationDate);
+      return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
+    });
+    const pool = recent.length > 0 ? recent : archive.slice(0, 60);
+    return groupWatchlistMatches(pool, watched, { maxPerTopic: 2 });
+  }, [archive, settings.watchedTopics]);
+
+  const inferTrendArea = (businessArea: string): IndustryRelevanceArea => {
+    const lower = (businessArea || '').toLowerCase();
+    if (lower.includes('local') || lower.includes('dub') || lower.includes('subtitle')) return 'localization';
+    if (lower.includes('prod') || lower.includes('vfx') || lower.includes('video')) return 'production';
+    if (lower.includes('ad') || lower.includes('ctv') || lower.includes('monet')) return 'advertising';
+    if (lower.includes('stream') || lower.includes('ott')) return 'streaming';
+    if (lower.includes('discov') || lower.includes('metadata') || lower.includes('search')) return 'discovery';
+    if (lower.includes('infra') || lower.includes('cloud') || lower.includes('gpu') || lower.includes('infer')) return 'infrastructure';
+    if (lower.includes('studio') || lower.includes('right') || lower.includes('guild') || lower.includes('licens')) return 'studios';
+    if (lower.includes('research') || lower.includes('model')) return 'research';
+    return 'technology';
+  };
+
+  const toSelectedAiTrend = (trend: EmergingTrendItem): SelectedTrendView => {
+    const guidance = getTrendDecisionGuidance(inferTrendArea(trend.businessArea));
+    return {
+      id: trend.trendId,
+      title: trend.title,
+      classification: trend.classification,
+      confidence: trend.confidence,
+      confidenceScore: trend.confidenceScore,
+      confidenceReason: trend.confidenceReason,
+      publisherCount: trend.publisherCount,
+      publishers: trend.publishers,
+      timeHorizon: trend.timeHorizon,
+      whatChanged: trend.summary,
+      potentialImplication: trend.whyItMatters,
+      suggestedInvestigation: trend.suggestedInvestigation || guidance.suggestedInvestigation,
+      supportingArticles: trend.supportingArticles,
+      isAiGenerated: true,
+    };
+  };
+
+  const toSelectedSignalTrend = (cluster: RuleBasedTrendCluster): SelectedTrendView => {
+    const guidance = getTrendDecisionGuidance(cluster.area);
+    return {
+      id: cluster.clusterId,
+      title: cluster.title,
+      classification: cluster.classification,
+      confidence: cluster.confidence,
+      confidenceScore: cluster.confidenceScore,
+      confidenceReason: cluster.confidenceReason,
+      publisherCount: cluster.publisherCount,
+      publishers: cluster.publishers,
+      whatChanged: cluster.whatChanged || guidance.whatChanged,
+      potentialImplication: cluster.potentialImplication || guidance.potentialImplication,
+      suggestedInvestigation: cluster.suggestedInvestigation || guidance.suggestedInvestigation,
+      supportingArticles: cluster.articles,
+      isAiGenerated: false,
+    };
+  };
 
   const topThreeDevelopments = useMemo(() => {
     return [...archive]
@@ -345,6 +444,47 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         )}
       </section>
 
+      {/* Compact Technology Watchlist Strip */}
+      {watchlistMatchGroups.length > 0 && (
+        <section className="rounded-xl border border-[#6558F5]/25 bg-[#F5F4FF] p-4 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#182235]">
+              <Bell className="h-3.5 w-3.5 text-[#6558F5]" />
+              Technology Watchlist Updates
+            </h2>
+            <span className="font-mono-tabular text-[11px] text-[#475569]">
+              {watchlistMatchGroups.reduce((sum, g) => sum + g.articles.length, 0)} matched across{' '}
+              {watchlistMatchGroups.length}{' '}
+              {watchlistMatchGroups.length === 1 ? 'watched area' : 'watched areas'}
+            </span>
+          </div>
+          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+            {watchlistMatchGroups.map((group) => (
+              <div
+                key={group.topic.id}
+                className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2.5 space-y-1"
+              >
+                <div className="text-[11px] font-semibold text-[#6558F5]">{group.topic.label}</div>
+                {group.articles.slice(0, 1).map((article) => (
+                  <a
+                    key={article.articleId}
+                    href={article.articleUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="block text-xs font-medium leading-snug text-[#182235] hover:text-[#6558F5]"
+                  >
+                    <span className="line-clamp-2">{article.headline}</span>
+                    <span className="mt-0.5 block text-[11px] font-normal text-[#64748B]">
+                      {article.publisher}
+                    </span>
+                  </a>
+                ))}
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
+
       {/* 3. Emerging Trends */}
       <section className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
@@ -459,24 +599,58 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                     </p>
                   ) : (
                     <div className="grid gap-3 lg:grid-cols-2">
-                      {multiSourceTrends.map((trend) => (
-                        <div
-                          key={trend.trendId}
-                          className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 space-y-1.5"
-                        >
-                          <div className="flex flex-wrap items-baseline justify-between gap-2">
-                            <span className="font-semibold text-[#182235]">{trend.title}</span>
-                            <span className="font-mono-tabular text-[11px] font-semibold text-[#6558F5]">
-                              {trend.confidence ? `${trend.confidence} confidence · ` : ''}
-                              {trend.publisherCount} publishers
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-[#64748B]">
-                            {trend.publishers.join(', ')} · {trend.timeHorizon}
-                          </div>
-                          <p className="leading-relaxed text-[#475569]">{trend.summary}</p>
-                        </div>
-                      ))}
+                      {multiSourceTrends.map((trend) => {
+                        const view = toSelectedAiTrend(trend);
+                        return (
+                          <button
+                            key={trend.trendId}
+                            type="button"
+                            onClick={() => setSelectedTrend(view)}
+                            className="group flex flex-col justify-between rounded-xl border border-[#E5EAF2] bg-[#F8FAFC] p-4 text-left transition-colors hover:border-[#6558F5]/50 hover:bg-white space-y-2.5"
+                          >
+                            <div className="space-y-1.5">
+                              <div className="flex flex-wrap items-baseline justify-between gap-2 text-[11px]">
+                                <span className="font-semibold text-[#6558F5]">
+                                  Multi-publisher trend
+                                </span>
+                                <span className="font-mono-tabular font-semibold text-[#182235]">
+                                  {typeof trend.confidenceScore === 'number'
+                                    ? `${trend.confidenceScore}/100`
+                                    : trend.confidence
+                                      ? `${trend.confidence} confidence`
+                                      : `${trend.publisherCount} publishers`}
+                                </span>
+                              </div>
+                              <div className="text-sm font-semibold text-[#182235] group-hover:text-[#6558F5]">
+                                {trend.title}
+                              </div>
+                              <div className="text-[11px] text-[#64748B]">
+                                {trend.publisherCount} publishers · {trend.publishers.join(', ')} · {trend.timeHorizon}
+                              </div>
+                            </div>
+
+                            <div className="space-y-1.5 border-t border-[#E5EAF2] pt-2.5 text-[11px] leading-relaxed text-[#475569]">
+                              <div>
+                                <span className="font-semibold text-[#182235]">What changed? </span>
+                                {view.whatChanged}
+                              </div>
+                              <div>
+                                <span className="font-semibold text-[#182235]">Potential implication: </span>
+                                {view.potentialImplication}
+                              </div>
+                              <div>
+                                <span className="font-semibold text-[#6558F5]">Suggested investigation: </span>
+                                {view.suggestedInvestigation}
+                              </div>
+                            </div>
+
+                            <div className="flex items-center justify-between pt-1 text-[11px] font-semibold text-[#6558F5]">
+                              <span>Explore {trend.supportingArticles.length} supporting stories</span>
+                              <ChevronRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                            </div>
+                          </button>
+                        );
+                      })}
                     </div>
                   )}
 
@@ -502,38 +676,145 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           </p>
         ) : (
           <div className="grid gap-3 border-t border-[#E5EAF2] pt-4 text-xs lg:grid-cols-2">
-            {ruleBasedClusters.map((cluster) => (
-              <div
-                key={cluster.clusterId}
-                className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 space-y-1.5"
-              >
-                <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <span className="font-semibold text-[#182235]">{cluster.title}</span>
-                  <span className="font-mono-tabular text-[11px] font-semibold text-[#6558F5]">
-                    {cluster.confidence ? `${cluster.confidence} · ` : ''}
-                    {cluster.publisherCount} publishers · {cluster.articleCount} stories
-                  </span>
-                </div>
-                <div className="text-[11px] text-[#64748B]">
-                  {cluster.publishers.join(', ')}
-                </div>
-                <ul className="space-y-1 pt-1">
-                  {cluster.articles.slice(0, 2).map((sa) => (
-                    <li key={sa.sourceArticleId} className="truncate">
-                      <a
-                        href={sa.articleUrl}
-                        target="_blank"
-                        rel="noreferrer"
-                        className="inline-flex max-w-full items-center gap-1 text-[#182235] hover:text-[#6558F5]"
-                      >
-                        <span className="truncate">{sa.headline}</span>
-                        <ExternalLink className="h-3 w-3 shrink-0" />
-                      </a>
-                    </li>
-                  ))}
-                </ul>
+            {ruleBasedClusters.map((cluster) => {
+              const view = toSelectedSignalTrend(cluster);
+              return (
+                <button
+                  key={cluster.clusterId}
+                  type="button"
+                  onClick={() => setSelectedTrend(view)}
+                  className="group flex flex-col justify-between rounded-xl border border-[#E5EAF2] bg-[#F8FAFC] p-4 text-left transition-colors hover:border-[#6558F5]/50 hover:bg-white space-y-2.5"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-baseline justify-between gap-2 text-[11px]">
+                      <span className="font-semibold text-[#6558F5]">
+                        Multi-publisher trend
+                      </span>
+                      <span className="font-mono-tabular font-semibold text-[#182235]">
+                        {typeof cluster.confidenceScore === 'number'
+                          ? `${cluster.confidenceScore}/100`
+                          : cluster.confidence
+                            ? `${cluster.confidence} confidence`
+                            : `${cluster.publisherCount} publishers`}
+                      </span>
+                    </div>
+                    <div className="text-sm font-semibold text-[#182235] group-hover:text-[#6558F5]">
+                      {cluster.title}
+                    </div>
+                    <div className="text-[11px] text-[#64748B]">
+                      {cluster.publisherCount} publishers · {cluster.articleCount} stories · {cluster.publishers.join(', ')}
+                    </div>
+                  </div>
+
+                  <ul className="space-y-1 text-[11px] text-[#334155]">
+                    {cluster.articles.slice(0, 3).map((sa) => (
+                      <li key={sa.sourceArticleId} className="truncate">
+                        • {sa.headline}{' '}
+                        <span className="text-[#64748B]">— {sa.publisher}</span>
+                      </li>
+                    ))}
+                  </ul>
+
+                  <div className="space-y-1.5 border-t border-[#E5EAF2] pt-2.5 text-[11px] leading-relaxed text-[#475569]">
+                    <div>
+                      <span className="font-semibold text-[#182235]">What changed? </span>
+                      {view.whatChanged}
+                    </div>
+                    <div>
+                      <span className="font-semibold text-[#182235]">Potential implication: </span>
+                      {view.potentialImplication}
+                    </div>
+                    <div>
+                      <span className="font-semibold text-[#6558F5]">Suggested investigation: </span>
+                      {view.suggestedInvestigation}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-1 text-[11px] font-semibold text-[#6558F5]">
+                    <span>Explore {cluster.articles.length} supporting stories &amp; analyses</span>
+                    <ChevronRight className="h-3.5 w-3.5 transition-transform group-hover:translate-x-0.5" />
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Weekly Trend Movement Indicator */}
+        {weeklyMovement.rows.length > 0 && (
+          <div className="border-t border-[#E5EAF2] pt-4 space-y-2.5">
+            <div className="flex flex-wrap items-baseline justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-semibold text-[#182235]">
+                  Weekly Trend Movement
+                </h3>
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Compares two equal 7-day windows using deduplicated articles and distinct publisher counts.
+                  {!weeklyMovement.hasPreviousBaseline
+                    ? ' Previous 7-day window has no archived articles yet.'
+                    : ''}
+                </p>
               </div>
-            ))}
+              <span className="font-mono-tabular text-[11px] text-[#64748B]">
+                Prev: {weeklyMovement.previousWindowArticles} · Curr: {weeklyMovement.currentWindowArticles} dedup. articles
+              </span>
+            </div>
+
+            <div className="overflow-x-auto rounded-lg border border-[#E5EAF2]">
+              <table className="w-full min-w-[540px] text-left text-xs">
+                <thead className="bg-[#F8FAFC] text-[11px] font-semibold text-[#64748B]">
+                  <tr>
+                    <th className="px-3.5 py-2">Trend</th>
+                    <th className="px-3.5 py-2">Previous week</th>
+                    <th className="px-3.5 py-2">Current week</th>
+                    <th className="px-3.5 py-2">Movement</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#F1F5F9]">
+                  {weeklyMovement.rows.map((row) => {
+                    const movementColor =
+                      row.movement === 'Rising'
+                        ? 'text-[#21A67A]'
+                        : row.movement === 'Declining'
+                          ? 'text-[#DC5555]'
+                          : row.movement === 'New'
+                            ? 'text-[#6558F5]'
+                            : row.movement === 'Single-source'
+                              ? 'text-[#B45309]'
+                              : 'text-[#64748B]';
+
+                    return (
+                      <tr key={row.clusterId} className="bg-white">
+                        <td className="px-3.5 py-2.5">
+                          <div className="font-medium text-[#182235]">{row.title}</div>
+                          <div className="text-[11px] text-[#64748B]">{row.diversityNote}</div>
+                        </td>
+                        <td className="px-3.5 py-2.5 font-mono-tabular text-[#475569]">
+                          {row.previousCount} {row.previousCount === 1 ? 'article' : 'articles'}
+                          <div className="text-[10px] text-[#94A3B8]">
+                            {row.previousPublisherCount} {row.previousPublisherCount === 1 ? 'pub' : 'pubs'}
+                          </div>
+                        </td>
+                        <td className="px-3.5 py-2.5 font-mono-tabular font-semibold text-[#182235]">
+                          {row.currentCount} {row.currentCount === 1 ? 'article' : 'articles'}
+                          <div className="text-[10px] font-normal text-[#94A3B8]">
+                            {row.currentPublisherCount} {row.currentPublisherCount === 1 ? 'pub' : 'pubs'}
+                          </div>
+                        </td>
+                        <td className="px-3.5 py-2.5">
+                          <span className={`inline-flex items-center gap-1 font-semibold ${movementColor}`}>
+                            {row.movement === 'Rising' && <TrendingUp className="h-3.5 w-3.5" />}
+                            {row.movement === 'Declining' && <TrendingDown className="h-3.5 w-3.5" />}
+                            {row.movement === 'Stable' && <Minus className="h-3.5 w-3.5" />}
+                            {row.movement}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
           </div>
         )}
       </section>
@@ -859,6 +1140,20 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
           </div>
         )}
       </div>
+
+      <TrendDetailModal
+        trend={selectedTrend}
+        archive={archiveWithLocalAnalyses}
+        canAnalyze={canGenerateBriefing}
+        budgetExceeded={Boolean(effectiveUsage?.budgetExceeded)}
+        onClose={() => setSelectedTrend(null)}
+        onArticleAnalyzed={(articleId, analysis, nextUsage) => {
+          setLocalAnalyses((prev) => ({ ...prev, [articleId]: analysis }));
+          if (nextUsage) setLocalAiUsage(nextUsage);
+          void onRefresh?.();
+        }}
+        onNotify={onNotify}
+      />
     </div>
   );
 };

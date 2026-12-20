@@ -2,6 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { Bookmark, Loader2, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
 import { ExecutiveDiscussionPackCard } from './ExecutiveDiscussionPackCard';
+import { TechnologyWatchlistCard } from './TechnologyWatchlistCard';
 import {
   computeIndustryRelevance,
   computeIntelligenceScore,
@@ -16,12 +17,14 @@ import type {
   PrimaryCategory,
   PriorityLevel,
   RegionCode,
+  TechnologyWatchlistTopicId,
   WeeklyInsightRecord,
 } from '../shared/types';
 
 interface NewsArchiveProps {
   archive: ArticleRecord[];
   weeklyInsights: WeeklyInsightRecord[];
+  watchedTopics?: TechnologyWatchlistTopicId[];
   canRunAi?: boolean;
   geminiConfigured?: boolean;
   aiUsage?: AiUsageSummary;
@@ -44,6 +47,7 @@ const CATEGORIES: PrimaryCategory[] = [
 export const NewsArchive: React.FC<NewsArchiveProps> = ({
   archive,
   weeklyInsights,
+  watchedTopics = [],
   canRunAi = true,
   geminiConfigured = true,
   aiUsage,
@@ -972,6 +976,14 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
             aiUsage={effectiveUsage}
             onGenerate={handleGeneratePack}
             compact={false}
+          />
+
+          <TechnologyWatchlistCard
+            archive={archive}
+            watchedTopics={watchedTopics}
+            canEdit={canRunAi}
+            onRefresh={onRefresh}
+            onNotify={onNotify}
           />
 
           <div className="rounded-xl border border-[#E5EAF2] bg-white">

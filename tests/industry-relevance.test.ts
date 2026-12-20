@@ -205,7 +205,8 @@ describe('M&E Intelligence Score prioritization', () => {
     assert.ok(incidentalScore.total >= 0 && incidentalScore.total < strongScore.total);
     assert.ok(strongScore.breakdown.sourceCredibility > incidentalScore.breakdown.sourceCredibility);
     assert.ok(strongScore.breakdown.recency > incidentalScore.breakdown.recency);
-    assert.ok(strongScore.weightsNote.toLowerCase().includes('illustrative'));
+    assert.ok(strongScore.weightsNote.toLowerCase().includes('calibrated'));
+    assert.ok(strongScore.weightsNote.includes('120-article'));
   });
 });
 

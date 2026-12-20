@@ -609,6 +609,7 @@ export default function App() {
               <NewsArchive
                 archive={state.archive}
                 weeklyInsights={state.weeklyInsights}
+                watchedTopics={state.settings.watchedTopics || []}
                 canRunAi={(state.role || 'admin') !== 'viewer'}
                 geminiConfigured={Boolean(state.geminiConfigured)}
                 aiUsage={state.aiUsage}

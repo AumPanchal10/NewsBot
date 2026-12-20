@@ -135,4 +135,49 @@ describe('URL canonicalization & duplicate/related-story clustering', () => {
     assert.equal(result.duplicatesRemoved, 0);
     assert.equal(result.updatedExisting.length, 0);
   });
+
+  it('normalizes hostname and scheme while preserving path and query-value casing', () => {
+    const upperHost = canonicalizeUrl('http://WWW.Example.COM/Posts/MyStory/?Token=AbC&utm_campaign=fall');
+    const lowerHost = canonicalizeUrl('https://example.com/Posts/MyStory?Token=AbC');
+    const differentCase = canonicalizeUrl('https://example.com/posts/mystory?Token=abc');
+
+    assert.equal(upperHost, lowerHost);
+    assert.equal(upperHost, 'https://example.com/Posts/MyStory?Token=AbC');
+    assert.notEqual(upperHost, differentCase);
+  });
+
+  it('deduplicates two incoming articles sharing a canonical URL even with completely different headlines', () => {
+    const first = makeArticle({
+      articleId: 'ART-URL-1',
+      headline: 'Major streaming studio unveils automated lip-sync suite',
+      publisher: 'Variety',
+      sourceTier: 1,
+      priorityScore: 92,
+      articleUrl: 'http://www.variety.com/2026/CasePath/Story?ID=XyZ&utm_source=rss#hero',
+    });
+    const second = makeArticle({
+      articleId: 'ART-URL-2',
+      headline: 'Quarterly advertising revenue climbs across European markets',
+      publisher: 'Variety Syndication',
+      sourceTier: 2,
+      priorityScore: 85,
+      articleUrl: 'https://variety.com/2026/CasePath/Story/?ID=XyZ&fbclid=abc123',
+    });
+    const differentCasePath = makeArticle({
+      articleId: 'ART-URL-3',
+      headline: 'Unrelated semiconductor benchmark sets inference latency record',
+      publisher: 'TechCrunch',
+      sourceTier: 1,
+      priorityScore: 80,
+      articleUrl: 'https://variety.com/2026/casepath/story?ID=xyz',
+    });
+
+    const result = deduplicateArticles([second, first, differentCasePath], []);
+    assert.equal(result.accepted.length, 2);
+    assert.equal(result.duplicatesRemoved, 1);
+    assert.deepEqual(
+      result.accepted.map((a) => a.articleId),
+      ['ART-URL-1', 'ART-URL-3']
+    );
+  });
 });

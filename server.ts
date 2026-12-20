@@ -13,6 +13,7 @@ import {
   isGeminiConfigured,
 } from './src/server/aiInsights.ts';
 import { detectRuleBasedTrends } from './src/shared/industryRelevance.ts';
+import { sanitizeWatchedTopicIds } from './src/shared/watchlist.ts';
 import { buildDailyDigest } from './src/server/digestBuilder.ts';
 import { getServerEmailCapabilities, sendEmailViaServerProvider } from './src/server/emailDelivery.ts';
 import { validateFeedEndpoint } from './src/server/feedEngine.ts';
@@ -39,6 +40,7 @@ import {
   verifySessionTokenDurable,
 } from './src/server/sessionAuth.ts';
 import {
+  AI_RESERVATION_TTL_MS,
   buildWorkspaceMemberViews,
   checkDurableRateLimit,
   createWorkspaceRecord,
@@ -50,6 +52,7 @@ import {
   loadDatabase,
   mutateDatabase,
   releaseWorkspaceAiReservation,
+  renewWorkspaceAiReservation,
   reserveWorkspaceAiQuota,
   resolveWorkspaceForSession,
   settleWorkspaceAiReservation,
@@ -133,6 +136,22 @@ const inFlightDiscussionPacks = new Map<
     aiUsage: Awaited<ReturnType<typeof settleWorkspaceAiReservation>>;
   }>
 >();
+
+function startAiReservationHeartbeat(
+  workspaceId: string,
+  reservation: { reservationId: string; ownerToken: string }
+): () => void {
+  const intervalMs = Math.max(15_000, Math.floor(AI_RESERVATION_TTL_MS / 3));
+  const timer = setInterval(() => {
+    renewWorkspaceAiReservation(workspaceId, reservation.reservationId, reservation.ownerToken)
+      .then((res) => {
+        if (!res.renewed) clearInterval(timer);
+      })
+      .catch(() => undefined);
+  }, intervalMs);
+  timer.unref?.();
+  return () => clearInterval(timer);
+}
 
 function extractBearerToken(req: express.Request): string | undefined {
   const header = req.headers.authorization;
@@ -1334,7 +1353,9 @@ async function startServer() {
       if (raceFlight) {
         await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
           operation: 'article_analysis',
+          ownerToken: reservation.ownerToken,
           cancelled: true,
+          providerInvoked: false,
         }).catch(() => {});
         const joined = await raceFlight;
         return res.json({
@@ -1347,6 +1368,7 @@ async function startServer() {
       }
 
       const work = (async () => {
+        const stopHeartbeat = startAiReservationHeartbeat(ctx.workspace.workspaceId, reservation);
         let capturedUsage: Awaited<ReturnType<typeof analyzeArticleWithGemini>>['usage'] | undefined;
         try {
           const { analysis, usage } = await analyzeArticleWithGemini(article);
@@ -1362,7 +1384,9 @@ async function startServer() {
             ctx.workspace.workspaceId,
             reservation.reservationId,
             ctx.account.userId,
-            usage
+            usage,
+            Date.now(),
+            reservation.ownerToken
           );
           return { articleId: article.articleId, aiAnalysis: analysis, aiUsage: updatedUsage };
         } catch (workErr) {
@@ -1376,8 +1400,10 @@ async function startServer() {
             {
               operation: 'article_analysis',
               userId: ctx.account.userId,
+              ownerToken: reservation.ownerToken,
               timedOut,
               cancelled,
+              providerInvoked: errUsage ? errUsage.providerInvoked : Boolean(capturedUsage),
               errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
               reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Article analysis failed.'),
               inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
@@ -1393,6 +1419,8 @@ async function startServer() {
             }
           ).catch(() => {});
           throw workErr;
+        } finally {
+          stopHeartbeat();
         }
       })();
 
@@ -1489,7 +1517,9 @@ async function startServer() {
       if (inFlightWeeklyBriefings.has(lockKey)) {
         await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
           operation: 'weekly_briefing',
+          ownerToken: reservation.ownerToken,
           cancelled: true,
+          providerInvoked: false,
         }).catch(() => {});
         return res.status(409).json({
           error: 'A weekly briefing is already being generated for this workspace. Please wait a moment.',
@@ -1523,6 +1553,7 @@ async function startServer() {
       res.on('close', onClose);
 
       const work = (async () => {
+        const stopHeartbeat = startAiReservationHeartbeat(ctx.workspace.workspaceId, reservation);
         let capturedUsage:
           | Awaited<ReturnType<typeof generateWeeklyBriefingWithGemini>>['usage']
           | undefined;
@@ -1543,7 +1574,9 @@ async function startServer() {
             ctx.workspace.workspaceId,
             reservation.reservationId,
             ctx.account.userId,
-            usage
+            usage,
+            Date.now(),
+            reservation.ownerToken
           );
           return { briefing, briefings: savedBriefings, aiUsage: updatedUsage };
         } catch (workErr) {
@@ -1557,8 +1590,10 @@ async function startServer() {
             {
               operation: 'weekly_briefing',
               userId: ctx.account.userId,
+              ownerToken: reservation.ownerToken,
               timedOut,
               cancelled,
+              providerInvoked: errUsage ? errUsage.providerInvoked : Boolean(capturedUsage),
               errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
               reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Weekly briefing failed.'),
               inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
@@ -1574,6 +1609,8 @@ async function startServer() {
             }
           ).catch(() => {});
           throw workErr;
+        } finally {
+          stopHeartbeat();
         }
       })();
 
@@ -1679,7 +1716,9 @@ async function startServer() {
       if (inFlightTrendReports.has(lockKey)) {
         await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
           operation: 'trend_detection',
+          ownerToken: reservation.ownerToken,
           cancelled: true,
+          providerInvoked: false,
         }).catch(() => {});
         return res.status(409).json({
           error: 'Trend detection is already running for this workspace. Please wait a moment.',
@@ -1713,6 +1752,7 @@ async function startServer() {
       res.on('close', onClose);
 
       const work = (async () => {
+        const stopHeartbeat = startAiReservationHeartbeat(ctx.workspace.workspaceId, reservation);
         let capturedUsage:
           | Awaited<ReturnType<typeof detectTrendsWithGemini>>['usage']
           | undefined;
@@ -1733,7 +1773,9 @@ async function startServer() {
             ctx.workspace.workspaceId,
             reservation.reservationId,
             ctx.account.userId,
-            usage
+            usage,
+            Date.now(),
+            reservation.ownerToken
           );
           return { report, reports: savedReports, aiUsage: updatedUsage };
         } catch (workErr) {
@@ -1747,8 +1789,10 @@ async function startServer() {
             {
               operation: 'trend_detection',
               userId: ctx.account.userId,
+              ownerToken: reservation.ownerToken,
               timedOut,
               cancelled,
+              providerInvoked: errUsage ? errUsage.providerInvoked : Boolean(capturedUsage),
               errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
               reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Trend detection failed.'),
               inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
@@ -1764,6 +1808,8 @@ async function startServer() {
             }
           ).catch(() => {});
           throw workErr;
+        } finally {
+          stopHeartbeat();
         }
       })();
 
@@ -1861,7 +1907,9 @@ async function startServer() {
       if (inFlightDiscussionPacks.has(lockKey)) {
         await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
           operation: 'discussion_pack',
+          ownerToken: reservation.ownerToken,
           cancelled: true,
+          providerInvoked: false,
         }).catch(() => {});
         return res.status(409).json({
           error: 'An executive discussion pack is already being generated for this workspace. Please wait a moment.',
@@ -1895,6 +1943,7 @@ async function startServer() {
       res.on('close', onClose);
 
       const work = (async () => {
+        const stopHeartbeat = startAiReservationHeartbeat(ctx.workspace.workspaceId, reservation);
         let capturedUsage:
           | Awaited<ReturnType<typeof generateDiscussionPackWithGemini>>['usage']
           | undefined;
@@ -1915,7 +1964,9 @@ async function startServer() {
             ctx.workspace.workspaceId,
             reservation.reservationId,
             ctx.account.userId,
-            usage
+            usage,
+            Date.now(),
+            reservation.ownerToken
           );
           return { pack, packs: savedPacks, aiUsage: updatedUsage };
         } catch (workErr) {
@@ -1929,8 +1980,10 @@ async function startServer() {
             {
               operation: 'discussion_pack',
               userId: ctx.account.userId,
+              ownerToken: reservation.ownerToken,
               timedOut,
               cancelled,
+              providerInvoked: errUsage ? errUsage.providerInvoked : Boolean(capturedUsage),
               errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
               reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Discussion pack generation failed.'),
               inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
@@ -1946,6 +1999,8 @@ async function startServer() {
             }
           ).catch(() => {});
           throw workErr;
+        } finally {
+          stopHeartbeat();
         }
       })();
 
@@ -2123,6 +2178,9 @@ async function startServer() {
         if (typeof body.automationActive === 'boolean') {
           ws.settings.automationActive = body.automationActive;
         }
+        if (Array.isArray(body.watchedTopics)) {
+          ws.settings.watchedTopics = sanitizeWatchedTopicIds(body.watchedTopics);
+        }
 
         ws.settings.nextScheduledRun = computeNextScheduledRunDisplay(
           ws.settings.timezone,
@@ -2137,6 +2195,32 @@ async function startServer() {
       return res.json(updatedSettings);
     } catch (err) {
       return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save settings.' });
+    }
+  });
+
+  // Update followed technology watchlist topics (Admin or Editor)
+  app.patch('/api/watchlist', async (req: AuthedRequest, res) => {
+    try {
+      const ctx = await resolveContext(req, res, ['admin', 'editor']);
+      if (!ctx) return;
+
+      const rawTopics = req.body?.watchedTopics;
+      if (!Array.isArray(rawTopics)) {
+        return res.status(400).json({ error: 'watchedTopics must be an array of topic IDs.' });
+      }
+      const nextTopics = sanitizeWatchedTopicIds(rawTopics);
+
+      const saved = await mutateDatabase((db) => {
+        const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+        if (!ws) return null;
+        ws.settings.watchedTopics = nextTopics;
+        return [...nextTopics];
+      });
+
+      if (!saved) return res.status(404).json({ error: 'Workspace not found.' });
+      return res.json({ watchedTopics: saved });
+    } catch (err) {
+      return res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update watchlist.' });
     }
   });
 

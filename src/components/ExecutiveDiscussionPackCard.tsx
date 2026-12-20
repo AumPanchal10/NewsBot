@@ -1,5 +1,6 @@
 import React, { useState } from 'react';
-import { Check, Copy, ExternalLink, FileText, Loader2, Sparkles } from 'lucide-react';
+import { Check, Copy, Download, ExternalLink, FileText, Loader2, Sparkles } from 'lucide-react';
+import { exportDiscussionPackPdf } from '../lib/exportDiscussionPackPdf';
 import type { AiUsageSummary, ExecutiveDiscussionPack } from '../shared/types';
 import { PARAMOUNT_RELEVANCE_DISCLAIMER } from '../shared/industryRelevance';
 
@@ -21,7 +22,7 @@ function formatPackAsMarkdown(pack: ExecutiveDiscussionPack): string {
     `AI-generated interpretation — verify against linked publisher sources.`,
     `Note: ${PARAMOUNT_RELEVANCE_DISCLAIMER}`,
     '',
-    '## 1. Top Developments',
+    `## 1. Top Developments (${pack.topDevelopments.length} verified)`,
   ];
 
   pack.topDevelopments.forEach((dev, idx) => {
@@ -74,6 +75,8 @@ export const ExecutiveDiscussionPackCard: React.FC<ExecutiveDiscussionPackCardPr
 }) => {
   const [confirming, setConfirming] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [exported, setExported] = useState(false);
+  const [exportError, setExportError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState(!compact);
 
   const handleCopy = async () => {
@@ -84,6 +87,18 @@ export const ExecutiveDiscussionPackCard: React.FC<ExecutiveDiscussionPackCardPr
       setTimeout(() => setCopied(false), 2000);
     } catch {
       setCopied(false);
+    }
+  };
+
+  const handleExportPdf = () => {
+    if (!pack) return;
+    setExportError(null);
+    try {
+      exportDiscussionPackPdf(pack);
+      setExported(true);
+      setTimeout(() => setExported(false), 2500);
+    } catch (err) {
+      setExportError(err instanceof Error ? err.message : 'Unable to export PDF.');
     }
   };
 
@@ -99,20 +114,36 @@ export const ExecutiveDiscussionPackCard: React.FC<ExecutiveDiscussionPackCardPr
           </h2>
           <p className="mt-0.5 text-xs text-[#64748B]">
             Team discussion pack · 30-minute session
-            {pack ? ` · ${pack.periodLabel} · ${pack.articleCountAnalyzed} articles reviewed` : ''}
+            {pack
+              ? ` · ${pack.periodLabel} · ${pack.topDevelopments.length} verified ${pack.topDevelopments.length === 1 ? 'development' : 'developments'} · ${pack.articleCountAnalyzed} articles reviewed`
+              : ''}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
           {pack && (
-            <button
-              type="button"
-              onClick={handleCopy}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] bg-white px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-slate-50"
-            >
-              {copied ? <Check className="h-3.5 w-3.5 text-[#21A67A]" /> : <Copy className="h-3.5 w-3.5" />}
-              {copied ? 'Copied' : 'Copy Pack'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleExportPdf}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#6558F5]/35 bg-[#F5F4FF] px-3 py-1.5 text-xs font-semibold text-[#6558F5] hover:bg-indigo-100"
+              >
+                {exported ? (
+                  <Check className="h-3.5 w-3.5 text-[#21A67A]" />
+                ) : (
+                  <Download className="h-3.5 w-3.5" />
+                )}
+                {exported ? 'PDF Exported' : 'Export PDF'}
+              </button>
+              <button
+                type="button"
+                onClick={handleCopy}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] bg-white px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-slate-50"
+              >
+                {copied ? <Check className="h-3.5 w-3.5 text-[#21A67A]" /> : <Copy className="h-3.5 w-3.5" />}
+                {copied ? 'Copied' : 'Copy Pack'}
+              </button>
+            </>
           )}
           {pack && compact && (
             <button
@@ -176,9 +207,9 @@ export const ExecutiveDiscussionPackCard: React.FC<ExecutiveDiscussionPackCardPr
         </div>
       )}
 
-      {error && (
+      {(error || exportError) && (
         <div className="rounded-lg border border-[#DC5555]/30 bg-red-50 px-3.5 py-2.5 text-xs text-[#991B1B]">
-          {error}
+          {error || exportError}
         </div>
       )}
 
@@ -224,7 +255,9 @@ export const ExecutiveDiscussionPackCard: React.FC<ExecutiveDiscussionPackCardPr
             <div className="space-y-5 border-t border-[#E5EAF2] pt-4">
               {/* 1. Top Developments */}
               <div>
-                <h3 className="font-semibold text-[#182235]">1. Top Developments</h3>
+                <h3 className="font-semibold text-[#182235]">
+                  1. Top Developments ({pack.topDevelopments.length} verified)
+                </h3>
                 <ol className="mt-2 space-y-2.5">
                   {pack.topDevelopments.map((dev, idx) => (
                     <li

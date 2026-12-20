@@ -733,5 +733,115 @@ describe('Executive Discussion Pack prompt injection & source verification', () 
       (err: unknown) => err instanceof AiInsightError && err.code === 'VALIDATION'
     );
   });
+
+  it('requires 3 distinct top developments when 3+ valid sources exist and a separate deep dive when 4+ exist', () => {
+    const a1 = makeArticle({ articleId: 'DP-S1', headline: 'Story 1', publisher: 'Variety', articleUrl: 'https://variety.example.com/s1' });
+    const a2 = makeArticle({ articleId: 'DP-S2', headline: 'Story 2', publisher: 'Deadline', articleUrl: 'https://deadline.example.com/s2' });
+    const a3 = makeArticle({ articleId: 'DP-S3', headline: 'Story 3', publisher: 'Adweek', articleUrl: 'https://adweek.example.com/s3' });
+    const a4 = makeArticle({ articleId: 'DP-S4', headline: 'Story 4', publisher: 'TechCrunch', articleUrl: 'https://techcrunch.example.com/s4' });
+    const fourSources = new Map([
+      [a1.articleId, a1],
+      [a2.articleId, a2],
+      [a3.articleId, a3],
+      [a4.articleId, a4],
+    ]);
+
+    const baseRest = {
+      mediaApplications: {
+        production: 'Pre-vis',
+        streaming: 'Discovery',
+        advertising: 'CTV',
+        localization: 'Dubbing',
+        opportunities: ['Efficiency'],
+        risks: ['Governance'],
+      },
+      discussionQuestions: {
+        workflowImplementation: 'Where to pilot?',
+        barriers: 'What blocks adoption?',
+        experimentIdea: 'Try a small benchmark.',
+      },
+      suggestedNextSteps: {
+        researchTask: 'Audit vendors.',
+        prototypeOpportunity: 'Run POC.',
+        followUpTopic: 'Check cost trends.',
+      },
+    };
+
+    // Only 2 unique valid top developments when 4 valid sources exist -> rejected
+    assert.throws(
+      () =>
+        validateDiscussionPackPayload(
+          {
+            topDevelopments: [
+              { articleId: 'DP-S1', whyItMatters: 'First' },
+              { articleId: 'DP-S1', whyItMatters: 'Duplicate' },
+              { articleId: 'DP-S2', whyItMatters: 'Second' },
+            ],
+            technologyDeepDive: {
+              articleId: 'DP-S4',
+              howItWorks: 'Works.',
+              limitationsAndMaturity: 'Early.',
+            },
+            ...baseRest,
+          },
+          fourSources,
+          'Dec 12 – Dec 19, 2026',
+          4
+        ),
+      (err: unknown) =>
+        err instanceof AiInsightError &&
+        err.code === 'VALIDATION' &&
+        err.message.includes('expected 3 distinct verified top developments')
+    );
+
+    // 3 unique top developments, but deep dive reuses DP-S3 when DP-S4 is available -> rejected
+    assert.throws(
+      () =>
+        validateDiscussionPackPayload(
+          {
+            topDevelopments: [
+              { articleId: 'DP-S1', whyItMatters: 'First' },
+              { articleId: 'DP-S2', whyItMatters: 'Second' },
+              { articleId: 'DP-S3', whyItMatters: 'Third' },
+            ],
+            technologyDeepDive: {
+              articleId: 'DP-S3',
+              howItWorks: 'Works.',
+              limitationsAndMaturity: 'Early.',
+            },
+            ...baseRest,
+          },
+          fourSources,
+          'Dec 12 – Dec 19, 2026',
+          4
+        ),
+      (err: unknown) =>
+        err instanceof AiInsightError &&
+        err.code === 'VALIDATION' &&
+        err.message.includes('distinct source article separate from top developments')
+    );
+
+    // 4 distinct verified sources -> succeeds
+    const validPack = validateDiscussionPackPayload(
+      {
+        topDevelopments: [
+          { articleId: 'DP-S1', whyItMatters: 'First' },
+          { articleId: 'DP-S2', whyItMatters: 'Second' },
+          { articleId: 'DP-S3', whyItMatters: 'Third' },
+        ],
+        technologyDeepDive: {
+          articleId: 'DP-S4',
+          howItWorks: 'Works.',
+          limitationsAndMaturity: 'Early.',
+        },
+        ...baseRest,
+      },
+      fourSources,
+      'Dec 12 – Dec 19, 2026',
+      4
+    );
+    assert.equal(validPack.topDevelopments.length, 3);
+    assert.equal(validPack.technologyDeepDive.sourceArticleId, 'DP-S4');
+  });
 });
 
