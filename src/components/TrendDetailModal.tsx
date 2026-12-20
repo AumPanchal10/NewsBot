@@ -147,6 +147,7 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
       role="dialog"
       aria-modal="true"
       aria-labelledby="trend-detail-title"
+      data-dialog-layer="drawer"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

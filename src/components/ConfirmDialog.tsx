@@ -36,10 +36,11 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
 
   return (
     <div
-      className="ds-animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-[#0B1220]/45 p-4 backdrop-blur-[2px]"
+      className="ds-animate-fade-in fixed inset-0 z-[60] flex items-center justify-center bg-[#0B1220]/45 p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
+      data-dialog-layer="confirm"
       onClick={(e) => {
         if (!loading && e.target === e.currentTarget) onCancel();
       }}

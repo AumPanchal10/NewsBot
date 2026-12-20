@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useId, useMemo, useState } from 'react';
 import { Bell, Check, ChevronDown, ChevronUp, ExternalLink, Loader2 } from 'lucide-react';
 import { api } from '../lib/api';
 import {
@@ -23,6 +23,7 @@ export const TechnologyWatchlistCard: React.FC<TechnologyWatchlistCardProps> = (
   onRefresh,
   onNotify,
 }) => {
+  const matchesPanelId = useId();
   const [savingId, setSavingId] = useState<TechnologyWatchlistTopicId | null>(null);
   const [localWatched, setLocalWatched] = useState<TechnologyWatchlistTopicId[] | null>(null);
   const [selectedTopicId, setSelectedTopicId] = useState<TechnologyWatchlistTopicId | null>(null);
@@ -123,41 +124,38 @@ export const TechnologyWatchlistCard: React.FC<TechnologyWatchlistCardProps> = (
             return (
               <div
                 key={topic.id}
-                onClick={() => handleSelectTopic(topic.id)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') {
-                    e.preventDefault();
-                    handleSelectTopic(topic.id);
-                  }
-                }}
-                className={`group flex cursor-pointer flex-col justify-between rounded-xl border p-3.5 transition-colors focus:outline-none focus:ring-2 focus:ring-[#6558F5]/30 ${
+                className={`flex items-stretch justify-between gap-2 rounded-xl border transition-colors ${
                   isSelected
                     ? 'border-[#6558F5] bg-[#F5F4FF]'
                     : isFollowing
-                      ? 'border-[#6558F5]/40 bg-[#F5F4FF]/70 hover:bg-[#F5F4FF]'
-                      : 'border-[#E5EAF2] bg-white hover:bg-[#F8FAFC]'
+                      ? 'border-[#6558F5]/40 bg-[#F5F4FF]/70'
+                      : 'border-[#E5EAF2] bg-white'
                 }`}
               >
-                <div className="space-y-1">
-                  <div className="flex items-start justify-between gap-2">
-                    <h3 className="text-xs font-semibold text-[#182235] leading-snug">
-                      {topic.label}
-                    </h3>
-                    {isFollowing && (
-                      <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-[#6558F5]">
-                        Followed
-                      </span>
-                    )}
+                <button
+                  type="button"
+                  aria-expanded={isSelected}
+                  aria-controls={isSelected ? matchesPanelId : undefined}
+                  onClick={() => handleSelectTopic(topic.id)}
+                  className="group flex min-w-0 flex-1 flex-col justify-between rounded-l-xl p-3.5 text-left transition-colors hover:bg-black/[0.02] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[#6558F5]/40"
+                >
+                  <div className="w-full space-y-1">
+                    <div className="flex items-start justify-between gap-2">
+                      <h3 className="text-xs font-semibold text-[#182235] leading-snug">
+                        {topic.label}
+                      </h3>
+                      {isFollowing && (
+                        <span className="shrink-0 text-[10px] font-semibold uppercase tracking-wide text-[#6558F5]">
+                          Followed
+                        </span>
+                      )}
+                    </div>
+                    <p className="line-clamp-1 text-[11px] text-[#64748B]" title={topic.description}>
+                      {topic.description}
+                    </p>
                   </div>
-                  <p className="line-clamp-1 text-[11px] text-[#64748B]" title={topic.description}>
-                    {topic.description}
-                  </p>
-                </div>
 
-                <div className="mt-3 flex items-center justify-between gap-2 border-t border-[#E5EAF2]/80 pt-2.5">
-                  <span className="inline-flex items-center gap-1 font-mono-tabular text-[11px] text-[#64748B] group-hover:text-[#182235]">
+                  <span className="mt-3 inline-flex items-center gap-1 border-t border-[#E5EAF2]/80 pt-2.5 font-mono-tabular text-[11px] text-[#64748B] group-hover:text-[#182235]">
                     <span>
                       {count} {count === 1 ? 'match' : 'matches'}
                     </span>
@@ -167,15 +165,15 @@ export const TechnologyWatchlistCard: React.FC<TechnologyWatchlistCardProps> = (
                       <ChevronDown className="h-3 w-3" />
                     )}
                   </span>
+                </button>
 
+                <div className="flex shrink-0 items-end border-l border-[#E5EAF2]/60 px-3 py-3.5">
                   <button
                     type="button"
+                    aria-pressed={isFollowing}
                     disabled={!canEdit || Boolean(savingId)}
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      handleToggleTopic(topic.id, topic.label);
-                    }}
-                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                    onClick={() => handleToggleTopic(topic.id, topic.label)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-semibold transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6558F5]/40 disabled:opacity-60 ${
                       isFollowing
                         ? 'bg-[#6558F5] text-white hover:bg-[#5446E6]'
                         : 'border border-[#E5EAF2] bg-white text-[#334155] hover:border-[#CBD5E1] hover:bg-slate-50'
@@ -196,7 +194,12 @@ export const TechnologyWatchlistCard: React.FC<TechnologyWatchlistCardProps> = (
 
         {/* Expanded matches shown ONLY when a topic is selected */}
         {selectedTopicMeta && (
-          <div className="rounded-xl border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-3">
+          <div
+            id={matchesPanelId}
+            role="region"
+            aria-label={`${selectedTopicMeta.label} recent matches`}
+            className="rounded-xl border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-3"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF2] pb-2.5">
               <div>
                 <h3 className="text-xs font-semibold text-[#182235]">
