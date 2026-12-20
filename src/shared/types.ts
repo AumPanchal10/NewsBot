@@ -105,9 +105,25 @@ export interface Stage2RelevanceAssessment {
   confidence: RelevanceConfidence;
   businessFunction: string;
   explanation: string;
-  evidenceQuote: string;
+  /** AI-generated evidence summary derived from source metadata (not a verbatim quote). */
+  supportingEvidence: string;
+  /** @deprecated Legacy field retained only for backward-compatible rendering of older cached analyses. */
+  evidenceQuote?: string;
   sourcePublisher: string;
   sourceUrl: string;
+}
+
+export interface IntelligenceScoreResult {
+  total: number;
+  tier: 'High' | 'Medium' | 'Low';
+  breakdown: {
+    businessRelevance: number;
+    industryImpact: number;
+    sourceCredibility: number;
+    recency: number;
+    strategicOpportunity: number;
+  };
+  weightsNote: string;
 }
 
 export interface OpportunityRiskAssessment {
@@ -119,12 +135,23 @@ export interface OpportunityRiskAssessment {
   timeHorizon: AssessmentTimeHorizon;
 }
 
+export interface ParamountRelevanceAssessment {
+  streaming: string;
+  contentProduction: string;
+  advertising: string;
+  localization: string;
+  contentIntelligence: string;
+  infrastructure: string;
+  disclaimer: string;
+}
+
 export interface ArticleAiAnalysis {
   analyzedAt: string;
   model: string;
   isAiGenerated?: true;
   relevanceAssessment?: Stage2RelevanceAssessment;
   opportunityRiskAssessment?: OpportunityRiskAssessment;
+  paramountRelevance?: ParamountRelevanceAssessment;
   whyItMatters: {
     whatHappened: string;
     whyItMatters: string;
@@ -169,6 +196,8 @@ export interface TrendSupportingArticle {
   publicationDate: string;
 }
 
+export type TrendClassification = 'multi-publisher-trend' | 'single-source-development';
+
 export interface EmergingTrendItem {
   trendId: string;
   title: string;
@@ -180,6 +209,10 @@ export interface EmergingTrendItem {
   publisherCount: number;
   publishers: string[];
   supportingArticles: TrendSupportingArticle[];
+  classification?: TrendClassification;
+  confidence?: RelevanceConfidence;
+  confidenceScore?: number;
+  confidenceReason?: string;
 }
 
 export interface EmergingTrendReport {
@@ -190,6 +223,7 @@ export interface EmergingTrendReport {
   periodLabel: string;
   articleCountAnalyzed: number;
   trends: EmergingTrendItem[];
+  singleSourceDevelopments?: EmergingTrendItem[];
 }
 
 export interface RuleBasedTrendCluster {
@@ -200,37 +234,129 @@ export interface RuleBasedTrendCluster {
   publisherCount: number;
   publishers: string[];
   articles: TrendSupportingArticle[];
+  classification?: TrendClassification;
+  confidence?: RelevanceConfidence;
+  confidenceScore?: number;
+  confidenceReason?: string;
 }
 
-export type AiOperationType = 'article_analysis' | 'weekly_briefing' | 'trend_detection';
+export interface DiscussionPackDevelopment {
+  sourceArticleId: string;
+  headline: string;
+  publisher: string;
+  articleUrl: string;
+  whyItMatters: string;
+}
+
+export interface DiscussionPackDeepDive {
+  sourceArticleId: string;
+  headline: string;
+  publisher: string;
+  articleUrl: string;
+  howItWorks: string;
+  limitationsAndMaturity: string;
+}
+
+export interface ExecutiveDiscussionPack {
+  packId: string;
+  generatedAt: string;
+  model: string;
+  isAiGenerated: true;
+  title: string;
+  sessionDurationLabel: string;
+  periodLabel: string;
+  articleCountAnalyzed: number;
+  topDevelopments: DiscussionPackDevelopment[];
+  technologyDeepDive: DiscussionPackDeepDive;
+  mediaApplications: {
+    production: string;
+    streaming: string;
+    advertising: string;
+    localization: string;
+    opportunities: string[];
+    risks: string[];
+  };
+  discussionQuestions: {
+    workflowImplementation: string;
+    barriers: string;
+    experimentIdea: string;
+  };
+  suggestedNextSteps: {
+    researchTask: string;
+    prototypeOpportunity: string;
+    followUpTopic: string;
+  };
+}
+
+export type AiOperationType =
+  | 'article_analysis'
+  | 'weekly_briefing'
+  | 'trend_detection'
+  | 'discussion_pack';
+
+export type AiCostStatus = 'measured' | 'estimated' | 'zero' | 'unknown';
+
+export interface AiFailureRecord {
+  at: string;
+  userId?: string;
+  operation: AiOperationType;
+  errorCode: string;
+  reason: string;
+  timedOut: boolean;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  totalTokens: number | null;
+  /** null means provider cost is unknown (distinct from confirmed 0). */
+  costUsd: number | null;
+  /** Actual or conservative fallback USD counted against the daily budget. */
+  budgetCostUsd: number;
+  costStatus: AiCostStatus;
+}
 
 export interface AiOperationUsageSummary {
   requests: number;
+  successfulRequests?: number;
   failedRequests: number;
   timedOutRequests: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  failedCostUsd?: number;
+  failedTokens?: number;
+  unknownCostRequests?: number;
+  zeroCostRequests?: number;
   avgDurationMs: number;
 }
 
 export interface AiUsageSummary {
   dateKey: string;
   requestsToday: number;
+  successfulRequests?: number;
   maxDailyRequests: number;
   userRequestsToday: number;
+  userFailedRequests?: number;
   maxDailyUserRequests: number;
   inputTokens: number;
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  successfulCostUsd?: number;
+  failedCostUsd?: number;
+  failedTokens?: number;
+  unknownCostRequests?: number;
+  zeroCostRequests?: number;
+  costStatus?: AiCostStatus;
   dailyBudgetUsd: number;
   tokensEstimated: boolean;
   budgetExceeded: boolean;
   failedRequests?: number;
   timedOutRequests?: number;
+  reservedRequests?: number;
+  reservedCostUsd?: number;
   byOperation?: Partial<Record<AiOperationType, AiOperationUsageSummary>>;
+  errorCounts?: Record<string, number>;
+  recentFailures?: AiFailureRecord[];
 }
 
 export interface CategoryRuleConfig {

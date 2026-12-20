@@ -7,10 +7,12 @@ import {
   AiInsightError,
   analyzeArticleWithGemini,
   detectTrendsWithGemini,
+  generateDiscussionPackWithGemini,
   generateWeeklyBriefingWithGemini,
   type AiInteractionClient,
   type AiTelemetryEvent,
 } from '../src/server/aiInsights.ts';
+import { PARAMOUNT_RELEVANCE_DISCLAIMER } from '../src/shared/industryRelevance.ts';
 import {
   getWorkspaceAiUsageSummary,
   loadDatabase,
@@ -53,7 +55,7 @@ function makeValidArticleAnalysisJson(overrides: Record<string, unknown> = {}): 
     relevanceConfidence: 'High',
     businessFunction: 'Localization & dubbing',
     relevanceExplanation: 'Direct streaming localization workflow pilot with consent controls.',
-    evidenceQuote: 'The pilot tests voice cloning with talent consent across four languages.',
+    supportingEvidence: 'Summary noting voice-cloning pilot tested with talent consent across four languages.',
     businessOpportunity: 'Faster multi-language catalog releases',
     operationalImpact: 'Reduced manual dubbing turnaround',
     financialImpact: 'Potential localization cost savings',
@@ -473,6 +475,8 @@ describe('Structured per-operation AI cost and reliability monitoring', () => {
       assert.equal(summary.requestsToday, 2);
       assert.equal(summary.failedRequests, 2);
       assert.equal(summary.timedOutRequests, 1);
+      assert.equal(summary.unknownCostRequests, 2);
+      assert.equal(summary.zeroCostRequests, 0);
       assert.equal(summary.byOperation?.article_analysis?.requests, 2);
       assert.equal(summary.byOperation?.article_analysis?.failedRequests, 1);
       assert.equal(summary.byOperation?.article_analysis?.avgDurationMs, 1000);
@@ -485,4 +489,261 @@ describe('Structured per-operation AI cost and reliability monitoring', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('captures provider usage on malformed JSON, validation errors, and error metadata while distinguishing zero vs unknown cost', async () => {
+    const article = makeArticle();
+
+    // 1. Malformed JSON WITH provider usage metadata -> measured cost captured
+    const malformedTelemetry: AiTelemetryEvent[] = [];
+    await assert.rejects(
+      () =>
+        analyzeArticleWithGemini(article, {
+          client: makeMockClient(async () => ({
+            output_text: '{broken json',
+            usage: { total_input_tokens: 500, total_output_tokens: 120, total_tokens: 620 },
+          })),
+          onTelemetry: (e) => malformedTelemetry.push(e),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'MALFORMED_JSON');
+        assert.equal(err.usage?.costStatus, 'measured');
+        assert.equal(err.usage?.inputTokens, 500);
+        assert.equal(err.usage?.outputTokens, 120);
+        assert.equal(err.usage?.totalTokens, 620);
+        assert.ok((err.usage?.costUsd ?? 0) > 0);
+        assert.equal(err.usage?.budgetCostUsd, err.usage?.costUsd);
+        return true;
+      }
+    );
+    assert.equal(malformedTelemetry[0].costStatus, 'measured');
+    assert.equal(malformedTelemetry[0].inputTokens, 500);
+
+    // 2. Output validation failure WITHOUT usage metadata -> estimated cost captured
+    await assert.rejects(
+      () =>
+        analyzeArticleWithGemini(article, {
+          client: makeMockClient(async () => ({
+            output_text: JSON.stringify({ whatHappened: 'Incomplete payload' }),
+          })),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'VALIDATION');
+        assert.equal(err.usage?.costStatus, 'estimated');
+        assert.ok((err.usage?.inputTokens ?? 0) > 0);
+        assert.ok((err.usage?.outputTokens ?? 0) > 0);
+        assert.ok((err.usage?.costUsd ?? 0) > 0);
+        return true;
+      }
+    );
+
+    // 3. Thrown provider error carrying usageMetadata -> real tokens captured
+    await assert.rejects(
+      () =>
+        analyzeArticleWithGemini(article, {
+          client: makeMockClient(async () => {
+            throw Object.assign(new Error('500 upstream failure'), {
+              usageMetadata: { promptTokenCount: 310, candidatesTokenCount: 40, totalTokenCount: 350 },
+            });
+          }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'UPSTREAM');
+        assert.equal(err.usage?.costStatus, 'measured');
+        assert.equal(err.usage?.inputTokens, 310);
+        assert.equal(err.usage?.outputTokens, 40);
+        assert.ok((err.usage?.costUsd ?? 0) > 0);
+        return true;
+      }
+    );
+
+    // 4. Timeout after dispatch with NO usage metadata -> costUsd is null (unknown), budgetCostUsd > 0
+    await assert.rejects(
+      () =>
+        analyzeArticleWithGemini(article, {
+          timeoutMs: 25,
+          client: makeMockClient(
+            async (_params, opts) =>
+              new Promise((_resolve, reject) => {
+                opts?.signal?.addEventListener(
+                  'abort',
+                  () => reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })),
+                  { once: true }
+                );
+              })
+          ),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'TIMEOUT');
+        assert.equal(err.usage?.costStatus, 'unknown');
+        assert.equal(err.usage?.costUsd, null);
+        assert.equal(err.usage?.inputTokens, null);
+        assert.equal(err.usage?.outputTokens, null);
+        assert.ok((err.usage?.budgetCostUsd ?? 0) > 0);
+        return true;
+      }
+    );
+
+    // 5. Pre-provider cancellation & quota rejection -> confirmed zero cost (costUsd === 0)
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () =>
+        analyzeArticleWithGemini(article, {
+          signal: preAborted.signal,
+          client: makeMockClient(async () => ({ output_text: makeValidArticleAnalysisJson() })),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'CANCELLED');
+        assert.equal(err.usage?.costStatus, 'zero');
+        assert.equal(err.usage?.costUsd, 0);
+        assert.equal(err.usage?.budgetCostUsd, 0);
+        assert.equal(err.usage?.inputTokens, 0);
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        analyzeArticleWithGemini(article, {
+          client: makeMockClient(async () => {
+            throw new Error('429 quota exceeded');
+          }),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'QUOTA');
+        assert.equal(err.usage?.costStatus, 'zero');
+        assert.equal(err.usage?.costUsd, 0);
+        assert.equal(err.usage?.budgetCostUsd, 0);
+        return true;
+      }
+    );
+  });
 });
+
+describe('Paramount relevance layer & Executive Discussion Pack service', () => {
+  it('validates 6-dimension Paramount relevance fields and attaches mandatory non-official disclaimer', async () => {
+    const article = makeArticle();
+    const client = makeMockClient(async () => ({
+      output_text: makeValidArticleAnalysisJson({
+        paramountStreaming: 'Could potentially improve discovery across multilingual streaming catalogs.',
+        paramountContentProduction: 'No direct near-term implication identified.',
+        paramountAdvertising: 'No direct near-term implication identified.',
+        paramountLocalization: 'Could potentially accelerate dubbing turnaround.',
+        paramountContentIntelligence: 'Could assist subtitle metadata tagging.',
+        paramountInfrastructure: 'No direct near-term implication identified.',
+      }),
+      usage: { total_input_tokens: 300, total_output_tokens: 180, total_tokens: 480 },
+    }));
+
+    const { analysis } = await analyzeArticleWithGemini(article, { client });
+    assert.ok(analysis.paramountRelevance);
+    assert.equal(
+      analysis.paramountRelevance.disclaimer,
+      PARAMOUNT_RELEVANCE_DISCLAIMER
+    );
+    assert.equal(
+      analysis.paramountRelevance.localization,
+      'Could potentially accelerate dubbing turnaround.'
+    );
+    assert.equal(
+      analysis.paramountRelevance.infrastructure,
+      'No direct near-term implication identified.'
+    );
+  });
+
+  it('generates a source-linked Executive Discussion Pack with measured usage and rejects malformed JSON', async () => {
+    const articles = [
+      makeArticle({ articleId: 'DP-1', headline: 'Studio dubbing pilot', publisher: 'Variety', articleUrl: 'https://variety.example.com/1' }),
+      makeArticle({ articleId: 'DP-2', headline: 'CTV ad engine launch', publisher: 'Adweek', articleUrl: 'https://adweek.example.com/2' }),
+      makeArticle({ articleId: 'DP-3', headline: 'Fast video inference chip', publisher: 'TechCrunch', articleUrl: 'https://techcrunch.example.com/3' }),
+    ];
+
+    const client = makeMockClient(async (params) => {
+      assert.ok(params.system_instruction.includes('UNTRUSTED third-party source material'));
+      assert.ok(params.input.includes('<untrusted_article_data>'));
+      return {
+        output_text: JSON.stringify({
+          topDevelopments: [
+            { articleId: 'DP-1', whyItMatters: 'Shortens international release timelines.' },
+            { articleId: 'DP-2', whyItMatters: 'Improves ad-supported streaming yield.' },
+            { articleId: 'DP-3', whyItMatters: 'Lowers video model serving cost.' },
+          ],
+          technologyDeepDive: {
+            articleId: 'DP-3',
+            howItWorks: 'Quantized decoding cuts memory bandwidth during frame synthesis.',
+            limitationsAndMaturity: 'Early hardware availability; requires evaluation.',
+          },
+          mediaApplications: {
+            production: 'Faster pre-vis iterations.',
+            streaming: 'Personalized trailers and discovery.',
+            advertising: 'Contextual CTV targeting.',
+            localization: 'Automated dubbing QC pipelines.',
+            opportunities: ['Lower latency', 'Multilingual reach'],
+            risks: ['Rights governance', 'Vendor lock-in'],
+          },
+          discussionQuestions: {
+            workflowImplementation: 'Which workflow pilot has the shortest feedback loop?',
+            barriers: 'What legal or cost barriers block production use?',
+            experimentIdea: 'Run a bounded 2-week catalog dubbing QA test.',
+          },
+          suggestedNextSteps: {
+            researchTask: 'Review talent consent frameworks.',
+            prototypeOpportunity: 'Benchmark quantized video inference cost.',
+            followUpTopic: 'Revisit CTV contextual ad measurement next week.',
+          },
+        }),
+        usage: { total_input_tokens: 510, total_output_tokens: 340, total_tokens: 850 },
+      };
+    });
+
+    const { pack, usage } = await generateDiscussionPackWithGemini(articles, 'Dec 12 – Dec 19, 2026', {
+      client,
+    });
+
+    assert.equal(pack.isAiGenerated, true);
+    assert.equal(pack.title, 'Weekly AI & Media Intelligence');
+    assert.equal(pack.topDevelopments.length, 3);
+    assert.equal(pack.topDevelopments[0].articleUrl, 'https://variety.example.com/1');
+    assert.equal(pack.technologyDeepDive.sourceArticleId, 'DP-3');
+    assert.equal(pack.technologyDeepDive.publisher, 'TechCrunch');
+    assert.equal(usage.operation, 'discussion_pack');
+    assert.equal(usage.totalTokens, 850);
+
+    await assert.rejects(
+      () =>
+        generateDiscussionPackWithGemini(articles, 'Dec 12 – Dec 19, 2026', {
+          client: makeMockClient(async () => ({
+            output_text: '{not valid json',
+            usage: { total_input_tokens: 400, total_output_tokens: 10, total_tokens: 410 },
+          })),
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'MALFORMED_JSON');
+        assert.equal(err.usage?.totalTokens, 410);
+        assert.equal(err.usage?.costStatus, 'measured');
+        return true;
+      }
+    );
+
+    await assert.rejects(
+      () =>
+        generateDiscussionPackWithGemini(articles.slice(0, 2), 'Dec 12 – Dec 19, 2026', {
+          client,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof AiInsightError);
+        assert.equal(err.code, 'INVALID_INPUT');
+        assert.equal(err.statusCode, 400);
+        return true;
+      }
+    );
+  });
+});
+

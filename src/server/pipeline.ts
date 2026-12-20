@@ -170,7 +170,11 @@ export async function runCollectionPipeline(
       }
 
       const dedup = deduplicateArticles(candidateArticles, targetWs.archive);
-      targetWs.archive = [...dedup.accepted, ...targetWs.archive].sort(
+      const updatedById = new Map(dedup.updatedExisting.map((item) => [item.articleId, item]));
+      const refreshedExisting = targetWs.archive.map(
+        (existing) => updatedById.get(existing.articleId) ?? existing
+      );
+      targetWs.archive = [...dedup.accepted, ...refreshedExisting].sort(
         (a, b) => Date.parse(b.publicationDate) - Date.parse(a.publicationDate)
       );
 

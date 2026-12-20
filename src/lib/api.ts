@@ -7,6 +7,7 @@ import type {
   DigestPayload,
   EmergingTrendReport,
   ExecutionLog,
+  ExecutiveDiscussionPack,
   HealthCheckReport,
   PrimaryCategory,
   RegionCode,
@@ -31,6 +32,7 @@ export interface BootstrapResponse {
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings?: WeeklyExecutiveBriefing[];
   trendReports?: EmergingTrendReport[];
+  discussionPacks?: ExecutiveDiscussionPack[];
   isCollecting: boolean;
   activeWorkspaceId: string;
   activeWorkspaceName: string;
@@ -352,6 +354,22 @@ export const api = {
       trendReports: EmergingTrendReport[];
       aiUsage?: AiUsageSummary;
     }>('/api/trends/detect', {
+      method: 'POST',
+    }),
+
+  getDiscussionPacks: () =>
+    requestJson<{
+      discussionPacks: ExecutiveDiscussionPack[];
+      geminiConfigured: boolean;
+      aiUsage?: AiUsageSummary;
+    }>('/api/discussion-pack'),
+
+  generateDiscussionPack: () =>
+    requestJson<{
+      pack: ExecutiveDiscussionPack;
+      discussionPacks: ExecutiveDiscussionPack[];
+      aiUsage?: AiUsageSummary;
+    }>('/api/discussion-pack', {
       method: 'POST',
     }),
 };

@@ -5,6 +5,8 @@ import path from 'node:path';
 import { getDefaultCategoryRules, getDefaultSettings } from './config.ts';
 import { getDefaultSources } from './sourceRegistry.ts';
 import type {
+  AiCostStatus,
+  AiFailureRecord,
   AiOperationType,
   AiOperationUsageSummary,
   AiUsageSummary,
@@ -13,6 +15,7 @@ import type {
   CategoryRuleConfig,
   EmergingTrendReport,
   ExecutionLog,
+  ExecutiveDiscussionPack,
   SourceRecord,
   WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
@@ -46,8 +49,15 @@ export interface WorkspaceMemberRecord {
 
 export interface DailyAiUsageUserRecord {
   requests: number;
+  failedRequests?: number;
+  timedOutRequests?: number;
+  unknownCostRequests?: number;
+  zeroCostRequests?: number;
+  inputTokens?: number;
+  outputTokens?: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  failedCostUsd?: number;
 }
 
 export interface DailyAiUsageOperationRecord {
@@ -58,7 +68,20 @@ export interface DailyAiUsageOperationRecord {
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  failedCostUsd?: number;
+  failedTokens?: number;
+  unknownCostRequests?: number;
+  zeroCostRequests?: number;
   totalDurationMs: number;
+}
+
+export interface AiReservationRecord {
+  reservationId: string;
+  userId: string;
+  operation: AiOperationType;
+  reservedCostUsd: number;
+  createdAtMs: number;
+  expiresAtMs: number;
 }
 
 export interface DailyAiUsageRecord {
@@ -68,12 +91,39 @@ export interface DailyAiUsageRecord {
   outputTokens: number;
   totalTokens: number;
   estimatedCostUsd: number;
+  successfulCostUsd?: number;
+  failedCostUsd?: number;
+  failedTokens?: number;
+  unknownCostRequests?: number;
+  zeroCostRequests?: number;
   tokensEstimated: boolean;
   failedRequests?: number;
   timedOutRequests?: number;
+  pendingReservations?: AiReservationRecord[];
   byOperation?: Partial<Record<AiOperationType, DailyAiUsageOperationRecord>>;
+  errorCounts?: Record<string, number>;
+  recentFailures?: AiFailureRecord[];
   byUser: Record<string, DailyAiUsageUserRecord>;
   updatedAt: string;
+}
+
+export interface AiFailureAccountingInput {
+  operation: AiOperationType;
+  userId?: string;
+  timedOut?: boolean;
+  cancelled?: boolean;
+  errorCode?: string;
+  reason?: string;
+  inputTokens?: number | null;
+  outputTokens?: number | null;
+  totalTokens?: number | null;
+  /** null means provider cost is unknown (distinct from confirmed zero cost). */
+  costUsd?: number | null;
+  /** Conservative USD fallback charged to the daily budget when costUsd is null. */
+  budgetCostUsd?: number;
+  costStatus?: AiCostStatus;
+  estimated?: boolean;
+  durationMs?: number;
 }
 
 export interface WorkspaceRecord {
@@ -90,6 +140,7 @@ export interface WorkspaceRecord {
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings: WeeklyExecutiveBriefing[];
   trendReports: EmergingTrendReport[];
+  discussionPacks?: ExecutiveDiscussionPack[];
   aiUsage: DailyAiUsageRecord[];
 }
 
@@ -279,6 +330,7 @@ export function createWorkspaceRecord(params: {
     weeklyInsights: [],
     weeklyBriefings: [],
     trendReports: [],
+    discussionPacks: [],
     aiUsage: [],
   };
 }
@@ -309,6 +361,7 @@ export function createInitialDatabase(): PersistentDatabase {
         weeklyInsights: [],
         weeklyBriefings: [],
         trendReports: [],
+        discussionPacks: [],
         aiUsage: [],
       },
     ],
@@ -335,6 +388,11 @@ function pruneEphemeralRecords(db: PersistentDatabase, nowMs = Date.now()): void
       ws.aiUsage = [];
     } else {
       ws.aiUsage = ws.aiUsage.filter((u) => u.dateKey >= aiUsageCutoff).slice(-31);
+      for (const rec of ws.aiUsage) {
+        if (Array.isArray(rec.pendingReservations) && rec.pendingReservations.length > 0) {
+          rec.pendingReservations = rec.pendingReservations.filter((r) => r.expiresAtMs > nowMs);
+        }
+      }
     }
   }
 }
@@ -395,6 +453,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
         weeklyInsights: Array.isArray(ws.weeklyInsights) ? ws.weeklyInsights : [],
         weeklyBriefings: Array.isArray(ws.weeklyBriefings) ? ws.weeklyBriefings : [],
         trendReports: Array.isArray(ws.trendReports) ? ws.trendReports : [],
+        discussionPacks: Array.isArray(ws.discussionPacks) ? ws.discussionPacks : [],
         aiUsage: Array.isArray(ws.aiUsage) ? ws.aiUsage : [],
       };
     });
@@ -487,6 +546,7 @@ export function normalizeOrMigrateDatabase(parsed: Record<string, unknown>): {
           : [],
         weeklyBriefings: [],
         trendReports: [],
+        discussionPacks: [],
         aiUsage: [],
       },
     ],
@@ -890,13 +950,41 @@ export function getWorkspaceAiUsageSummary(
   const limits = getAiUsageLimits();
   const record = (workspace.aiUsage || []).find((u) => u.dateKey === dateKey);
   const userBucket = userId && record?.byUser ? record.byUser[userId] : undefined;
+  const activeReservations = (record?.pendingReservations || []).filter(
+    (r) => r.expiresAtMs > nowMs
+  );
+  const userActiveReservations = userId
+    ? activeReservations.filter((r) => r.userId === userId)
+    : [];
+  const reservedRequests = activeReservations.length;
+  const reservedCostUsd = Number(
+    activeReservations.reduce((sum, r) => sum + Math.max(0, r.reservedCostUsd || 0), 0).toFixed(6)
+  );
   const requestsToday = record?.requests || 0;
   const userRequestsToday = userBucket?.requests || 0;
+  const userFailedRequests = userBucket?.failedRequests || 0;
   const estimatedCostUsd = Number((record?.estimatedCostUsd || 0).toFixed(6));
+  const failedCostUsd = Number((record?.failedCostUsd || 0).toFixed(6));
+  const successfulCostUsd = Number(
+    (record?.successfulCostUsd ?? Math.max(0, estimatedCostUsd - failedCostUsd)).toFixed(6)
+  );
+  const unknownCostRequests = record?.unknownCostRequests || 0;
+  const zeroCostRequests = record?.zeroCostRequests || 0;
+  const costStatus: AiCostStatus =
+    unknownCostRequests > 0
+      ? 'unknown'
+      : record?.tokensEstimated
+        ? 'estimated'
+        : estimatedCostUsd === 0
+          ? 'zero'
+          : 'measured';
+  const effectiveRequests = requestsToday + reservedRequests;
+  const effectiveUserRequests = userRequestsToday + userActiveReservations.length;
+  const effectiveCostUsd = Number((estimatedCostUsd + reservedCostUsd).toFixed(6));
   const budgetExceeded =
-    requestsToday >= limits.maxDailyRequests ||
-    userRequestsToday >= limits.maxDailyUserRequests ||
-    estimatedCostUsd >= limits.dailyBudgetUsd;
+    effectiveRequests >= limits.maxDailyRequests ||
+    effectiveUserRequests >= limits.maxDailyUserRequests ||
+    effectiveCostUsd >= limits.dailyBudgetUsd;
 
   const byOperation: Partial<Record<AiOperationType, AiOperationUsageSummary>> = {};
   if (record?.byOperation) {
@@ -907,12 +995,17 @@ export function getWorkspaceAiUsageSummary(
       const totalCalls = Math.max(0, bucket.requests);
       byOperation[op] = {
         requests: bucket.requests,
+        successfulRequests: bucket.requests,
         failedRequests: bucket.failedRequests || 0,
         timedOutRequests: bucket.timedOutRequests || 0,
         inputTokens: bucket.inputTokens || 0,
         outputTokens: bucket.outputTokens || 0,
         totalTokens: bucket.totalTokens || 0,
         estimatedCostUsd: Number((bucket.estimatedCostUsd || 0).toFixed(6)),
+        failedCostUsd: Number((bucket.failedCostUsd || 0).toFixed(6)),
+        failedTokens: bucket.failedTokens || 0,
+        unknownCostRequests: bucket.unknownCostRequests || 0,
+        zeroCostRequests: bucket.zeroCostRequests || 0,
         avgDurationMs:
           totalCalls > 0 ? Math.round((bucket.totalDurationMs || 0) / totalCalls) : 0,
       };
@@ -922,20 +1015,368 @@ export function getWorkspaceAiUsageSummary(
   return {
     dateKey,
     requestsToday,
+    successfulRequests: requestsToday,
     maxDailyRequests: limits.maxDailyRequests,
     userRequestsToday,
+    userFailedRequests,
     maxDailyUserRequests: limits.maxDailyUserRequests,
     inputTokens: record?.inputTokens || 0,
     outputTokens: record?.outputTokens || 0,
     totalTokens: record?.totalTokens || 0,
     estimatedCostUsd,
+    successfulCostUsd,
+    failedCostUsd,
+    failedTokens: record?.failedTokens || 0,
+    unknownCostRequests,
+    zeroCostRequests,
+    costStatus,
     dailyBudgetUsd: limits.dailyBudgetUsd,
     tokensEstimated: Boolean(record?.tokensEstimated),
     budgetExceeded,
     failedRequests: record?.failedRequests || 0,
     timedOutRequests: record?.timedOutRequests || 0,
+    reservedRequests,
+    reservedCostUsd,
     byOperation,
+    errorCounts: record?.errorCounts ? { ...record.errorCounts } : {},
+    recentFailures: Array.isArray(record?.recentFailures) ? [...record.recentFailures] : [],
   };
+}
+
+export const AI_RESERVATION_TTL_MS = 3 * 60 * 1000;
+
+const DEFAULT_OPERATION_MAX_COST_USD: Record<AiOperationType, number> = {
+  article_analysis: 0.008,
+  weekly_briefing: 0.015,
+  trend_detection: 0.018,
+  discussion_pack: 0.018,
+};
+
+export function estimateMaxAiReservationCostUsd(operation: AiOperationType): number {
+  const override = Number(process.env.AI_RESERVATION_MAX_COST_USD);
+  if (Number.isFinite(override) && override > 0) {
+    return Number(override.toFixed(6));
+  }
+  return DEFAULT_OPERATION_MAX_COST_USD[operation];
+}
+
+function getOrCreateDailyAiRecord(
+  ws: WorkspaceRecord,
+  dateKey: string,
+  nowIso: string
+): DailyAiUsageRecord {
+  if (!Array.isArray(ws.aiUsage)) ws.aiUsage = [];
+  let record = ws.aiUsage.find((u) => u.dateKey === dateKey);
+  if (!record) {
+    record = {
+      dateKey,
+      requests: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      totalTokens: 0,
+      estimatedCostUsd: 0,
+      tokensEstimated: false,
+      failedRequests: 0,
+      timedOutRequests: 0,
+      pendingReservations: [],
+      byOperation: {},
+      byUser: {},
+      updatedAt: nowIso,
+    };
+    ws.aiUsage.push(record);
+  }
+  if (!Array.isArray(record.pendingReservations)) {
+    record.pendingReservations = [];
+  }
+  return record;
+}
+
+function sanitizeFailureReason(raw: string | undefined, fallback: string): string {
+  const cleaned = String(raw ?? '')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u001F\u007F]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+  return cleaned || fallback;
+}
+
+function getOrCreateOperationRecord(
+  record: DailyAiUsageRecord,
+  operation: AiOperationType
+): DailyAiUsageOperationRecord {
+  if (!record.byOperation) record.byOperation = {};
+  const existing = record.byOperation[operation];
+  if (existing) return existing;
+  const fresh: DailyAiUsageOperationRecord = {
+    requests: 0,
+    failedRequests: 0,
+    timedOutRequests: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    failedCostUsd: 0,
+    failedTokens: 0,
+    unknownCostRequests: 0,
+    zeroCostRequests: 0,
+    totalDurationMs: 0,
+  };
+  record.byOperation[operation] = fresh;
+  return fresh;
+}
+
+function getOrCreateUserUsageRecord(
+  record: DailyAiUsageRecord,
+  userId: string
+): DailyAiUsageUserRecord {
+  if (!record.byUser) record.byUser = {};
+  const existing = record.byUser[userId];
+  if (existing) return existing;
+  const fresh: DailyAiUsageUserRecord = {
+    requests: 0,
+    failedRequests: 0,
+    timedOutRequests: 0,
+    unknownCostRequests: 0,
+    zeroCostRequests: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    estimatedCostUsd: 0,
+    failedCostUsd: 0,
+  };
+  record.byUser[userId] = fresh;
+  return fresh;
+}
+
+function applyUsageToRecord(
+  record: DailyAiUsageRecord,
+  userId: string,
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    estimated: boolean;
+    costStatus?: AiCostStatus;
+    operation?: AiOperationType;
+    durationMs?: number;
+  },
+  nowIso: string
+): void {
+  const inputTokens = Math.max(0, Math.round(usage.inputTokens));
+  const outputTokens = Math.max(0, Math.round(usage.outputTokens));
+  const totalTokens = Math.max(inputTokens + outputTokens, Math.round(usage.totalTokens));
+  const cost = Math.max(0, Number(usage.estimatedCostUsd) || 0);
+  const durationMs = Math.max(0, Math.round(usage.durationMs || 0));
+  const isZero = usage.costStatus === 'zero';
+
+  record.requests += 1;
+  record.inputTokens += inputTokens;
+  record.outputTokens += outputTokens;
+  record.totalTokens += totalTokens;
+  record.estimatedCostUsd = Number((record.estimatedCostUsd + cost).toFixed(6));
+  record.successfulCostUsd = Number(((record.successfulCostUsd || 0) + cost).toFixed(6));
+  if (isZero) {
+    record.zeroCostRequests = (record.zeroCostRequests || 0) + 1;
+  }
+  record.tokensEstimated = record.tokensEstimated || usage.estimated;
+  record.updatedAt = nowIso;
+
+  if (usage.operation) {
+    const opRec = getOrCreateOperationRecord(record, usage.operation);
+    opRec.requests += 1;
+    opRec.inputTokens += inputTokens;
+    opRec.outputTokens += outputTokens;
+    opRec.totalTokens += totalTokens;
+    opRec.estimatedCostUsd = Number((opRec.estimatedCostUsd + cost).toFixed(6));
+    if (isZero) {
+      opRec.zeroCostRequests = (opRec.zeroCostRequests || 0) + 1;
+    }
+    opRec.totalDurationMs += durationMs;
+  }
+
+  const userRec = getOrCreateUserUsageRecord(record, userId);
+  userRec.requests += 1;
+  userRec.inputTokens = (userRec.inputTokens || 0) + inputTokens;
+  userRec.outputTokens = (userRec.outputTokens || 0) + outputTokens;
+  userRec.totalTokens += totalTokens;
+  userRec.estimatedCostUsd = Number((userRec.estimatedCostUsd + cost).toFixed(6));
+  if (isZero) {
+    userRec.zeroCostRequests = (userRec.zeroCostRequests || 0) + 1;
+  }
+}
+
+function applyFailureToRecord(
+  record: DailyAiUsageRecord,
+  failure: AiFailureAccountingInput,
+  nowIso: string,
+  fallbackReservedCostUsd = 0
+): void {
+  const timedOut = Boolean(failure.timedOut);
+  const errorCode =
+    sanitizeFailureReason(failure.errorCode, timedOut ? 'TIMEOUT' : failure.cancelled ? 'CANCELLED' : 'ERROR').slice(0, 40);
+  const reason = sanitizeFailureReason(
+    failure.reason,
+    timedOut ? 'Provider request timed out.' : failure.cancelled ? 'Request cancelled.' : 'AI request failed.'
+  );
+
+  const rawIn = typeof failure.inputTokens === 'number' && Number.isFinite(failure.inputTokens) && failure.inputTokens >= 0
+    ? Math.round(failure.inputTokens)
+    : null;
+  const rawOut = typeof failure.outputTokens === 'number' && Number.isFinite(failure.outputTokens) && failure.outputTokens >= 0
+    ? Math.round(failure.outputTokens)
+    : null;
+  const rawTotal = typeof failure.totalTokens === 'number' && Number.isFinite(failure.totalTokens) && failure.totalTokens >= 0
+    ? Math.round(failure.totalTokens)
+    : rawIn !== null || rawOut !== null
+      ? (rawIn ?? 0) + (rawOut ?? 0)
+      : null;
+
+  const explicitCost =
+    typeof failure.costUsd === 'number' && Number.isFinite(failure.costUsd) && failure.costUsd >= 0
+      ? Number(failure.costUsd.toFixed(6))
+      : failure.costUsd === null
+        ? null
+        : undefined;
+
+  const costStatus: AiCostStatus =
+    failure.costStatus ??
+    (explicitCost === null
+      ? 'unknown'
+      : explicitCost !== undefined
+        ? explicitCost === 0 && !failure.estimated
+          ? 'zero'
+          : failure.estimated
+            ? 'estimated'
+            : 'measured'
+        : failure.cancelled
+          ? 'zero'
+          : 'unknown');
+
+  const budgetCostUsd = Number(
+    Math.max(
+      0,
+      typeof failure.budgetCostUsd === 'number' && Number.isFinite(failure.budgetCostUsd)
+        ? failure.budgetCostUsd
+        : explicitCost !== undefined && explicitCost !== null
+          ? explicitCost
+          : costStatus === 'unknown'
+            ? fallbackReservedCostUsd
+            : 0
+    ).toFixed(6)
+  );
+
+  const storedCostUsd: number | null =
+    costStatus === 'unknown' ? null : explicitCost !== undefined ? explicitCost : budgetCostUsd;
+
+  const countAsFailure = !failure.cancelled;
+  const tokensIn = rawIn ?? 0;
+  const tokensOut = rawOut ?? 0;
+  const tokensTotal = rawTotal ?? 0;
+
+  if (countAsFailure) {
+    record.failedRequests = (record.failedRequests || 0) + 1;
+    if (timedOut) {
+      record.timedOutRequests = (record.timedOutRequests || 0) + 1;
+    }
+    if (!record.errorCounts) record.errorCounts = {};
+    record.errorCounts[errorCode] = (record.errorCounts[errorCode] || 0) + 1;
+  }
+
+  record.inputTokens += tokensIn;
+  record.outputTokens += tokensOut;
+  record.totalTokens += tokensTotal;
+  record.failedTokens = (record.failedTokens || 0) + tokensTotal;
+  record.estimatedCostUsd = Number((record.estimatedCostUsd + budgetCostUsd).toFixed(6));
+  record.failedCostUsd = Number(((record.failedCostUsd || 0) + budgetCostUsd).toFixed(6));
+
+  if (costStatus === 'unknown') {
+    record.unknownCostRequests = (record.unknownCostRequests || 0) + 1;
+    record.tokensEstimated = true;
+  } else if (costStatus === 'zero') {
+    record.zeroCostRequests = (record.zeroCostRequests || 0) + 1;
+  } else if (costStatus === 'estimated' || failure.estimated) {
+    record.tokensEstimated = true;
+  }
+  record.updatedAt = nowIso;
+
+  const opRec = getOrCreateOperationRecord(record, failure.operation);
+  if (countAsFailure) {
+    opRec.failedRequests += 1;
+    if (timedOut) {
+      opRec.timedOutRequests += 1;
+    }
+  }
+  opRec.inputTokens += tokensIn;
+  opRec.outputTokens += tokensOut;
+  opRec.totalTokens += tokensTotal;
+  opRec.failedTokens = (opRec.failedTokens || 0) + tokensTotal;
+  opRec.estimatedCostUsd = Number((opRec.estimatedCostUsd + budgetCostUsd).toFixed(6));
+  opRec.failedCostUsd = Number(((opRec.failedCostUsd || 0) + budgetCostUsd).toFixed(6));
+  if (costStatus === 'unknown') {
+    opRec.unknownCostRequests = (opRec.unknownCostRequests || 0) + 1;
+  } else if (costStatus === 'zero') {
+    opRec.zeroCostRequests = (opRec.zeroCostRequests || 0) + 1;
+  }
+
+  if (failure.userId) {
+    const userRec = getOrCreateUserUsageRecord(record, failure.userId);
+    if (countAsFailure) {
+      userRec.failedRequests = (userRec.failedRequests || 0) + 1;
+      if (timedOut) {
+        userRec.timedOutRequests = (userRec.timedOutRequests || 0) + 1;
+      }
+    }
+    userRec.inputTokens = (userRec.inputTokens || 0) + tokensIn;
+    userRec.outputTokens = (userRec.outputTokens || 0) + tokensOut;
+    userRec.totalTokens += tokensTotal;
+    userRec.estimatedCostUsd = Number((userRec.estimatedCostUsd + budgetCostUsd).toFixed(6));
+    userRec.failedCostUsd = Number(((userRec.failedCostUsd || 0) + budgetCostUsd).toFixed(6));
+    if (costStatus === 'unknown') {
+      userRec.unknownCostRequests = (userRec.unknownCostRequests || 0) + 1;
+    } else if (costStatus === 'zero') {
+      userRec.zeroCostRequests = (userRec.zeroCostRequests || 0) + 1;
+    }
+  }
+
+  if (countAsFailure || costStatus === 'unknown' || budgetCostUsd > 0) {
+    if (!Array.isArray(record.recentFailures)) record.recentFailures = [];
+    record.recentFailures.unshift({
+      at: nowIso,
+      ...(failure.userId ? { userId: failure.userId } : {}),
+      operation: failure.operation,
+      errorCode,
+      reason,
+      timedOut,
+      inputTokens: rawIn,
+      outputTokens: rawOut,
+      totalTokens: rawTotal,
+      costUsd: storedCostUsd,
+      budgetCostUsd,
+      costStatus,
+    });
+    record.recentFailures = record.recentFailures.slice(0, 10);
+  }
+}
+
+function removeReservationAcrossDays(
+  ws: WorkspaceRecord,
+  reservationId: string,
+  nowMs: number
+): { record: DailyAiUsageRecord; removed: AiReservationRecord } | null {
+  for (const rec of ws.aiUsage || []) {
+    if (!Array.isArray(rec.pendingReservations)) continue;
+    rec.pendingReservations = rec.pendingReservations.filter(
+      (r) => r.expiresAtMs > nowMs || r.reservationId === reservationId
+    );
+    const idx = rec.pendingReservations.findIndex((r) => r.reservationId === reservationId);
+    if (idx !== -1) {
+      const [removed] = rec.pendingReservations.splice(idx, 1);
+      return { record: rec, removed };
+    }
+  }
+  return null;
 }
 
 export function checkWorkspaceAiQuota(
@@ -943,29 +1384,229 @@ export function checkWorkspaceAiQuota(
   userId: string,
   nowMs = Date.now()
 ): { allowed: boolean; reason?: string; summary: AiUsageSummary } {
+  const dateKey = getUtcDateKey(nowMs);
+  const record = (workspace.aiUsage || []).find((u) => u.dateKey === dateKey);
+  const activeReservations = (record?.pendingReservations || []).filter(
+    (r) => r.expiresAtMs > nowMs
+  );
+  const userActiveCount = activeReservations.filter((r) => r.userId === userId).length;
   const summary = getWorkspaceAiUsageSummary(workspace, userId, nowMs);
-  if (summary.requestsToday >= summary.maxDailyRequests) {
+  const effectiveRequests = summary.requestsToday + (summary.reservedRequests || 0);
+  const effectiveUserRequests = summary.userRequestsToday + userActiveCount;
+  const effectiveCost = Number((summary.estimatedCostUsd + (summary.reservedCostUsd || 0)).toFixed(6));
+
+  if (effectiveRequests >= summary.maxDailyRequests) {
     return {
       allowed: false,
-      reason: `Daily workspace AI limit reached (${summary.requestsToday}/${summary.maxDailyRequests} requests). Resets at 00:00 UTC.`,
+      reason: `Daily workspace AI limit reached (${effectiveRequests}/${summary.maxDailyRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
       summary,
     };
   }
-  if (summary.userRequestsToday >= summary.maxDailyUserRequests) {
+  if (effectiveUserRequests >= summary.maxDailyUserRequests) {
     return {
       allowed: false,
-      reason: `Your daily AI analysis limit has been reached (${summary.userRequestsToday}/${summary.maxDailyUserRequests} requests). Resets at 00:00 UTC.`,
+      reason: `Your daily AI analysis limit has been reached (${effectiveUserRequests}/${summary.maxDailyUserRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
       summary,
     };
   }
-  if (summary.estimatedCostUsd >= summary.dailyBudgetUsd) {
+  if (effectiveCost >= summary.dailyBudgetUsd) {
     return {
       allowed: false,
-      reason: `Daily workspace AI budget reached ($${summary.estimatedCostUsd.toFixed(4)} / $${summary.dailyBudgetUsd.toFixed(2)}). Resets at 00:00 UTC.`,
+      reason: `Daily workspace AI budget reached ($${effectiveCost.toFixed(4)} / $${summary.dailyBudgetUsd.toFixed(2)} including active holds). Resets at 00:00 UTC.`,
       summary,
     };
   }
   return { allowed: true, summary };
+}
+
+/**
+ * Atomically reserves one AI request slot and an estimated maximum USD cost
+ * inside mutateDatabase() so concurrent requests for different articles cannot
+ * independently pass the same quota check and exceed shared workspace budgets.
+ */
+export async function reserveWorkspaceAiQuota(
+  workspaceId: string,
+  userId: string,
+  operation: AiOperationType,
+  options?: {
+    maxEstimatedCostUsd?: number;
+    ttlMs?: number;
+    nowMs?: number;
+  }
+): Promise<
+  | { allowed: true; reservation: AiReservationRecord; summary: AiUsageSummary }
+  | { allowed: false; reason: string; summary: AiUsageSummary }
+> {
+  const nowMs = options?.nowMs ?? Date.now();
+  const dateKey = getUtcDateKey(nowMs);
+  const nowIso = new Date(nowMs).toISOString();
+  const ttlMs =
+    typeof options?.ttlMs === 'number' && Number.isFinite(options.ttlMs) && options.ttlMs > 0
+      ? Math.floor(options.ttlMs)
+      : AI_RESERVATION_TTL_MS;
+  const reservedCostUsd = Number(
+    Math.max(
+      0,
+      options?.maxEstimatedCostUsd ?? estimateMaxAiReservationCostUsd(operation)
+    ).toFixed(6)
+  );
+  const limits = getAiUsageLimits();
+
+  return mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) {
+      throw new Error('Workspace not found for AI quota reservation.');
+    }
+
+    const record = getOrCreateDailyAiRecord(ws, dateKey, nowIso);
+    record.pendingReservations = (record.pendingReservations || []).filter(
+      (r) => r.expiresAtMs > nowMs
+    );
+
+    const active = record.pendingReservations;
+    const activeUserCount = active.filter((r) => r.userId === userId).length;
+    const activeReservedCost = Number(
+      active.reduce((sum, r) => sum + Math.max(0, r.reservedCostUsd || 0), 0).toFixed(6)
+    );
+    const userBucketRequests = record.byUser?.[userId]?.requests || 0;
+
+    const effectiveRequests = record.requests + active.length;
+    const effectiveUserRequests = userBucketRequests + activeUserCount;
+    const projectedCost = Number(
+      (record.estimatedCostUsd + activeReservedCost + reservedCostUsd).toFixed(6)
+    );
+
+    if (effectiveRequests + 1 > limits.maxDailyRequests) {
+      return {
+        allowed: false as const,
+        reason: `Daily workspace AI limit reached (${effectiveRequests}/${limits.maxDailyRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
+        summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
+      };
+    }
+
+    if (effectiveUserRequests + 1 > limits.maxDailyUserRequests) {
+      return {
+        allowed: false as const,
+        reason: `Your daily AI analysis limit has been reached (${effectiveUserRequests}/${limits.maxDailyUserRequests} requests including in-flight runs). Resets at 00:00 UTC.`,
+        summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
+      };
+    }
+
+    if (projectedCost > limits.dailyBudgetUsd) {
+      const committed = Number((record.estimatedCostUsd + activeReservedCost).toFixed(6));
+      return {
+        allowed: false as const,
+        reason: `Daily workspace AI budget cannot reserve this run ($${committed.toFixed(4)} committed + $${reservedCostUsd.toFixed(4)} est. max > $${limits.dailyBudgetUsd.toFixed(2)} daily budget). Resets at 00:00 UTC.`,
+        summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
+      };
+    }
+
+    const reservation: AiReservationRecord = {
+      reservationId: `AIR-${nowMs.toString(36)}-${crypto.randomBytes(4).toString('hex')}`,
+      userId,
+      operation,
+      reservedCostUsd,
+      createdAtMs: nowMs,
+      expiresAtMs: nowMs + ttlMs,
+    };
+
+    record.pendingReservations.push(reservation);
+    record.updatedAt = nowIso;
+
+    return {
+      allowed: true as const,
+      reservation,
+      summary: getWorkspaceAiUsageSummary(ws, userId, nowMs),
+    };
+  });
+}
+
+/**
+ * Reconciles a previously reserved AI quota hold against actual usage returned
+ * by Gemini, releasing any difference between the reserved max cost and actual cost.
+ */
+export async function settleWorkspaceAiReservation(
+  workspaceId: string,
+  reservationId: string,
+  userId: string,
+  usage: {
+    inputTokens: number;
+    outputTokens: number;
+    totalTokens: number;
+    estimatedCostUsd: number;
+    estimated: boolean;
+    costStatus?: AiCostStatus;
+    operation?: AiOperationType;
+    durationMs?: number;
+  },
+  nowMs = Date.now()
+): Promise<AiUsageSummary | null> {
+  const nowIso = new Date(nowMs).toISOString();
+
+  return mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) return null;
+
+    const match = removeReservationAcrossDays(ws, reservationId, nowMs);
+    const targetDateKey = match ? match.record.dateKey : getUtcDateKey(nowMs);
+    const record = match ? match.record : getOrCreateDailyAiRecord(ws, targetDateKey, nowIso);
+
+    applyUsageToRecord(
+      record,
+      userId,
+      {
+        ...usage,
+        operation: usage.operation ?? match?.removed.operation,
+      },
+      nowIso
+    );
+
+    return getWorkspaceAiUsageSummary(ws, userId, match?.removed.createdAtMs ?? nowMs);
+  });
+}
+
+/**
+ * Releases an unused AI quota reservation when a request fails, times out, or is
+ * cancelled, optionally recording failure/timeout telemetry counters.
+ */
+export async function releaseWorkspaceAiReservation(
+  workspaceId: string,
+  reservationId: string,
+  failure?: AiFailureAccountingInput,
+  nowMs = Date.now()
+): Promise<void> {
+  const nowIso = new Date(nowMs).toISOString();
+
+  await mutateDatabase((db) => {
+    const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
+    if (!ws) return;
+
+    const match = removeReservationAcrossDays(ws, reservationId, nowMs);
+    const shouldRecordCost =
+      Boolean(failure) &&
+      (!failure?.cancelled ||
+        failure.costStatus === 'unknown' ||
+        failure.costStatus === 'measured' ||
+        failure.costStatus === 'estimated' ||
+        (typeof failure.budgetCostUsd === 'number' && failure.budgetCostUsd > 0) ||
+        (typeof failure.costUsd === 'number' && failure.costUsd > 0));
+
+    const targetRecord = match
+      ? match.record
+      : shouldRecordCost
+        ? getOrCreateDailyAiRecord(ws, getUtcDateKey(nowMs), nowIso)
+        : null;
+
+    if (targetRecord && failure && shouldRecordCost) {
+      const attributedFailure: AiFailureAccountingInput = {
+        ...failure,
+        userId: failure.userId ?? match?.removed.userId,
+      };
+      applyFailureToRecord(targetRecord, attributedFailure, nowIso, match?.removed.reservedCostUsd ?? 0);
+    } else if (match) {
+      match.record.updatedAt = nowIso;
+    }
+  });
 }
 
 export async function recordWorkspaceAiUsage(
@@ -1062,7 +1703,8 @@ export async function recordWorkspaceAiFailure(
   workspaceId: string,
   operation: AiOperationType,
   timedOut: boolean,
-  nowMs = Date.now()
+  nowMs = Date.now(),
+  details?: Omit<AiFailureAccountingInput, 'operation' | 'timedOut'>
 ): Promise<void> {
   const dateKey = getUtcDateKey(nowMs);
   const nowIso = new Date(nowMs).toISOString();
@@ -1070,48 +1712,17 @@ export async function recordWorkspaceAiFailure(
   await mutateDatabase((db) => {
     const ws = db.workspaces.find((w) => w.workspaceId === workspaceId);
     if (!ws) return;
-    if (!Array.isArray(ws.aiUsage)) ws.aiUsage = [];
-    let record = ws.aiUsage.find((u) => u.dateKey === dateKey);
-    if (!record) {
-      record = {
-        dateKey,
-        requests: 0,
-        inputTokens: 0,
-        outputTokens: 0,
-        totalTokens: 0,
-        estimatedCostUsd: 0,
-        tokensEstimated: false,
-        failedRequests: 0,
-        timedOutRequests: 0,
-        byOperation: {},
-        byUser: {},
-        updatedAt: nowIso,
-      };
-      ws.aiUsage.push(record);
-    }
-
-    record.failedRequests = (record.failedRequests || 0) + 1;
-    if (timedOut) {
-      record.timedOutRequests = (record.timedOutRequests || 0) + 1;
-    }
-    record.updatedAt = nowIso;
-
-    if (!record.byOperation) record.byOperation = {};
-    const opRec = record.byOperation[operation] || {
-      requests: 0,
-      failedRequests: 0,
-      timedOutRequests: 0,
-      inputTokens: 0,
-      outputTokens: 0,
-      totalTokens: 0,
-      estimatedCostUsd: 0,
-      totalDurationMs: 0,
-    };
-    opRec.failedRequests += 1;
-    if (timedOut) {
-      opRec.timedOutRequests += 1;
-    }
-    record.byOperation[operation] = opRec;
+    const record = getOrCreateDailyAiRecord(ws, dateKey, nowIso);
+    applyFailureToRecord(
+      record,
+      {
+        ...details,
+        operation,
+        timedOut,
+      },
+      nowIso,
+      0
+    );
   });
 }
 

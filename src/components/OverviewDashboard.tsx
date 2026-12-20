@@ -1,13 +1,21 @@
 import React, { useMemo, useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, Layers, Loader2, Sparkles } from 'lucide-react';
 import { api } from '../lib/api';
-import { computeIndustryRelevance, detectRuleBasedTrends } from '../shared/industryRelevance';
+import { ExecutiveDiscussionPackCard } from './ExecutiveDiscussionPackCard';
+import {
+  computeIndustryRelevance,
+  computeIntelligenceScore,
+  detectRuleBasedTrends,
+  getParamountFocusDimensions,
+  PARAMOUNT_RELEVANCE_DISCLAIMER,
+} from '../shared/industryRelevance';
 import type {
   AiUsageSummary,
   AppSettings,
   ArticleRecord,
   EmergingTrendReport,
   ExecutionLog,
+  ExecutiveDiscussionPack,
   SourceRecord,
   WeeklyExecutiveBriefing,
   WeeklyInsightRecord,
@@ -21,6 +29,7 @@ interface OverviewDashboardProps {
   weeklyInsights: WeeklyInsightRecord[];
   weeklyBriefings?: WeeklyExecutiveBriefing[];
   trendReports?: EmergingTrendReport[];
+  discussionPacks?: ExecutiveDiscussionPack[];
   canGenerateBriefing?: boolean;
   aiUsage?: AiUsageSummary;
   isCollecting: boolean;
@@ -37,6 +46,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   weeklyInsights,
   weeklyBriefings = [],
   trendReports = [],
+  discussionPacks = [],
   canGenerateBriefing = true,
   aiUsage,
   isCollecting,
@@ -57,11 +67,16 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     trendReports.length > 0 ? 'ai' : 'signals'
   );
 
+  const [generatingPack, setGeneratingPack] = useState(false);
+  const [packError, setPackError] = useState<string | null>(null);
+  const [latestLocalPack, setLatestLocalPack] = useState<ExecutiveDiscussionPack | null>(null);
+
   const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
   const [showDetails, setShowDetails] = useState(false);
 
   const activeBriefing = latestLocalBriefing || weeklyBriefings[0] || null;
   const activeTrendReport = latestLocalTrendReport || trendReports[0] || null;
+  const activePack = latestLocalPack || discussionPacks[0] || null;
   const effectiveUsage = localAiUsage || aiUsage;
 
   const ruleBasedClusters = useMemo(() => {
@@ -71,7 +86,21 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
     });
     const pool = recent.length >= 6 ? recent : archive.slice(0, 60);
-    return detectRuleBasedTrends(pool, { minArticles: 2, maxClusters: 6, maxPerCluster: 5 });
+    return detectRuleBasedTrends(pool, { minArticles: 2, maxClusters: 4, maxPerCluster: 3 });
+  }, [archive]);
+
+  const topThreeDevelopments = useMemo(() => {
+    return [...archive]
+      .map((article) => ({ article, intel: computeIntelligenceScore(article) }))
+      .sort((a, b) => b.intel.total - a.intel.total || b.article.priorityScore - a.article.priorityScore)
+      .slice(0, 3);
+  }, [archive]);
+
+  const additionalDevelopments = useMemo(() => {
+    return [...archive]
+      .map((article) => ({ article, intel: computeIntelligenceScore(article) }))
+      .sort((a, b) => b.intel.total - a.intel.total || b.article.priorityScore - a.article.priorityScore)
+      .slice(3, 8);
   }, [archive]);
 
   const handleGenerateBriefing = async () => {
@@ -81,14 +110,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
     try {
       const res = await api.generateWeeklyBriefing();
       setLatestLocalBriefing(res.briefing);
-      if (res.aiUsage) {
-        setLocalAiUsage(res.aiUsage);
-      }
+      if (res.aiUsage) setLocalAiUsage(res.aiUsage);
       await onRefresh?.();
       onNotify?.('Weekly Executive Briefing generated.', 'success');
     } catch (err) {
-      const message =
-        err instanceof Error ? err.message : 'Unable to generate weekly briefing.';
+      const message = err instanceof Error ? err.message : 'Unable to generate weekly briefing.';
       setBriefingError(message);
       onNotify?.(message, 'error');
     } finally {
@@ -104,9 +130,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       const res = await api.detectTrends();
       setLatestLocalTrendReport(res.report);
       setTrendsViewMode('ai');
-      if (res.aiUsage) {
-        setLocalAiUsage(res.aiUsage);
-      }
+      if (res.aiUsage) setLocalAiUsage(res.aiUsage);
       await onRefresh?.();
       onNotify?.('Emerging trends detected across supporting publishers.', 'success');
     } catch (err) {
@@ -117,6 +141,25 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
       setDetectingTrends(false);
     }
   };
+
+  const handleGeneratePack = async () => {
+    setGeneratingPack(true);
+    setPackError(null);
+    try {
+      const res = await api.generateDiscussionPack();
+      setLatestLocalPack(res.pack);
+      if (res.aiUsage) setLocalAiUsage(res.aiUsage);
+      await onRefresh?.();
+      onNotify?.('Weekly AI & Media Intelligence discussion pack generated.', 'success');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to generate discussion pack.';
+      setPackError(message);
+      onNotify?.(message, 'error');
+    } finally {
+      setGeneratingPack(false);
+    }
+  };
+
   const stats = useMemo(() => {
     const now = Date.now();
     const last24hCutoff = now - 24 * 3600 * 1000;
@@ -159,233 +202,151 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
   }, [archive, sources]);
 
   const latestLog = logs[0] || null;
-  const recentHighPriority = useMemo(() => {
-    return [...archive]
-      .sort((a, b) => b.priorityScore - a.priorityScore)
-      .slice(0, 8);
-  }, [archive]);
+  const fallbackQuestions = activeBriefing?.discussionQuestions || [];
 
   return (
     <div className="space-y-6">
+      {/* Focused Header */}
       <div className="flex flex-wrap items-end justify-between gap-3">
         <div>
           <h1 className="font-display text-2xl font-bold tracking-tight text-[#182235] sm:text-[28px]">
             Today&apos;s Intelligence
           </h1>
           <p className="mt-1 text-sm text-[#64748B]">
-            What happened, why it matters, and what your Media &amp; Entertainment team should discuss.
+            Top 3 developments, why they matter, emerging themes, and topics for your next team session.
           </p>
         </div>
-        {effectiveUsage && (
-          <div className="text-[11px] font-mono-tabular text-[#64748B]">
-            AI today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} · Est. $
-            {effectiveUsage.estimatedCostUsd.toFixed(4)} / ${effectiveUsage.dailyBudgetUsd.toFixed(2)}
-          </div>
+        {archive.length === 0 && (
+          <button
+            type="button"
+            onClick={onRunCollection}
+            disabled={isCollecting}
+            className="rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+          >
+            {isCollecting ? 'Collecting Feeds…' : 'Run Collection Now'}
+          </button>
         )}
       </div>
 
-      {/* Compact Executive KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
-          <div className="text-[11px] font-medium text-[#64748B]">New (Last 24h)</div>
-          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#182235]">
-            {stats.collectedToday}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
-          <div className="text-[11px] font-medium text-[#64748B]">Media &amp; Studios</div>
-          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#E11D48]">
-            {stats.mediaEntertainment + stats.majorStudios}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
-          <div className="text-[11px] font-medium text-[#64748B]">Saved Insights</div>
-          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#182235]">
-            {weeklyInsights.length}
-          </div>
-        </div>
-
-        <div className="rounded-xl border border-[#E5EAF2] bg-white px-4 py-3.5">
-          <div className="text-[11px] font-medium text-[#64748B]">Healthy Sources</div>
-          <div className="font-mono-tabular mt-1 text-2xl font-bold leading-none text-[#182235]">
-            {stats.healthySourcesCount}/{stats.activeSourcesCount}
-          </div>
-        </div>
-      </div>
-
-      {/* Weekly Executive Briefing */}
-      <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
-        <div className="flex flex-wrap items-start justify-between gap-3">
+      {/* 1 & 2. Top 3 Developments + Why They Matter (+ Paramount potential focus areas) */}
+      <section className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
           <div>
             <h2 className="font-display text-base font-semibold text-[#182235]">
-              Weekly Executive Briefing
+              Top 3 Developments &amp; Why They Matter
             </h2>
             <p className="mt-0.5 text-xs text-[#64748B]">
-              Synthesizes up to 15 top stories from the last 7 days on demand—AI-generated interpretation linked directly to verified source articles.
+              Ranked by M&amp;E Intelligence Score. Implications are AI-assessed — not official Paramount initiatives.
             </p>
-            {effectiveUsage && (
-              <p className="mt-1 text-[11px] font-mono-tabular text-[#64748B]">
-                AI usage today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} workspace runs
-                {' · '}
-                Your quota: {effectiveUsage.userRequestsToday}/{effectiveUsage.maxDailyUserRequests}
-                {' · '}
-                Est. ${effectiveUsage.estimatedCostUsd.toFixed(4)} / ${effectiveUsage.dailyBudgetUsd.toFixed(2)}
-                {effectiveUsage.tokensEstimated ? ' (est. tokens)' : ''}
-              </p>
-            )}
           </div>
-          {canGenerateBriefing && (
-            <button
-              type="button"
-              onClick={() => setConfirmBriefing(true)}
-              disabled={generatingBriefing || archive.length === 0 || Boolean(effectiveUsage?.budgetExceeded)}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
-            >
-              {generatingBriefing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5" />
-              )}
-              {generatingBriefing
-                ? 'Generating…'
-                : activeBriefing
-                  ? 'Regenerate Briefing'
-                  : 'Generate Weekly Briefing'}
-            </button>
-          )}
+          <span className="text-[11px] font-mono-tabular text-[#64748B]">
+            {topThreeDevelopments.length > 0 ? `${archive.length} total stories` : 'Waiting for collection'}
+          </span>
         </div>
 
-        {confirmBriefing && !generatingBriefing && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#6558F5]/30 bg-[#F5F4FF] px-3.5 py-2.5 text-xs text-[#182235]">
-            <div>
-              <strong>Generate a new Weekly Executive Briefing?</strong>
-              <span className="ml-1.5 text-[#475569]">
-                Analyzes up to 15 archived stories and uses 1 daily workspace AI request.
-              </span>
-            </div>
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setConfirmBriefing(false)}
-                className="rounded-md border border-[#E5EAF2] bg-white px-2.5 py-1 font-medium text-[#334155] hover:bg-slate-50"
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                onClick={handleGenerateBriefing}
-                className="rounded-md bg-[#6558F5] px-2.5 py-1 font-semibold text-white hover:bg-[#5446E6]"
-              >
-                Confirm &amp; Generate
-              </button>
-            </div>
+        {topThreeDevelopments.length === 0 ? (
+          <div className="rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center">
+            <p className="text-sm font-medium text-[#182235]">No intelligence articles collected yet</p>
+            <p className="mt-1 text-xs text-[#64748B]">
+              Run a live collection across your verified RSS, Atom, and arXiv sources to surface today&apos;s top developments.
+            </p>
+            <button
+              type="button"
+              onClick={onRunCollection}
+              disabled={isCollecting}
+              className="mt-4 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+            >
+              {isCollecting ? 'Collecting Feeds…' : 'Run Collection Now'}
+            </button>
           </div>
-        )}
-
-        {briefingError && (
-          <div className="rounded-lg border border-[#DC5555]/30 bg-red-50 px-3.5 py-2.5 text-xs text-[#991B1B]">
-            {briefingError}
-          </div>
-        )}
-
-        {!activeBriefing ? (
-          <p className="text-xs text-[#64748B]">
-            No weekly briefing generated yet. Click <strong>Generate Weekly Briefing</strong> to compile five key developments, emerging trends, industry implications, notable company announcements, and discussion questions.
-          </p>
         ) : (
-          <div className="space-y-4 border-t border-[#E5EAF2] pt-4 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[#64748B]">
-              <span>
-                Period: <strong className="text-[#182235]">{activeBriefing.periodLabel}</strong> ·{' '}
-                {activeBriefing.articleCountAnalyzed} top stories reviewed · AI-generated interpretation (verify against linked sources)
-              </span>
-              <span className="font-mono-tabular">
-                Generated {new Date(activeBriefing.generatedAt).toLocaleString()}
-              </span>
-            </div>
+          <ol className="space-y-4">
+            {topThreeDevelopments.map(({ article, intel }, idx) => {
+              const rel = computeIndustryRelevance(article);
+              const focusDimensions = getParamountFocusDimensions(article);
+              const whySummary =
+                article.aiAnalysis?.whyItMatters?.whyItMatters || rel.note;
+              const isAiSummary = Boolean(article.aiAnalysis?.whyItMatters?.whyItMatters);
+              const scoreTooltip = `M&E Intelligence Score: ${intel.total}/100 · Relevance ${intel.breakdown.businessRelevance} · Impact ${intel.breakdown.industryImpact} · Credibility ${intel.breakdown.sourceCredibility} · Recency ${intel.breakdown.recency} · Opportunity ${intel.breakdown.strategicOpportunity} (${intel.weightsNote})`;
 
-            <div>
-              <div className="font-semibold text-[#182235]">Five Important Developments</div>
-              <ol className="mt-2 space-y-2.5">
-                {activeBriefing.fiveImportantDevelopments.map((item, idx) => (
-                  <li
-                    key={item.sourceArticleId || `${idx}-${item.headline}`}
-                    className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-3 space-y-1.5"
-                  >
-                    <div className="flex flex-wrap items-baseline justify-between gap-2">
-                      <div className="min-w-0 flex-1">
-                        <span className="text-[11px] font-medium uppercase tracking-wide text-[#64748B]">
-                          Source report · {item.publisher}
+              return (
+                <li
+                  key={article.articleId}
+                  className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-2.5"
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#64748B]">
+                        <span className="font-mono-tabular font-semibold text-[#182235]">
+                          0{idx + 1}
                         </span>
-                        <div>
-                          <a
-                            href={item.articleUrl}
-                            target="_blank"
-                            rel="noreferrer"
-                            className="inline-flex items-baseline gap-1 font-semibold text-[#182235] hover:text-[#6558F5]"
-                          >
-                            <span>
-                              {idx + 1}. {item.headline}
-                            </span>
-                            <ExternalLink className="h-3 w-3 shrink-0 self-center" />
-                          </a>
-                        </div>
+                        <span className="font-medium text-[#334155]">{article.publisher}</span>
+                        <span aria-hidden="true">·</span>
+                        <span
+                          className={`font-semibold ${
+                            rel.level === 'High'
+                              ? 'text-[#E11D48]'
+                              : rel.level === 'Medium'
+                                ? 'text-[#6558F5]'
+                                : 'text-[#64748B]'
+                          }`}
+                        >
+                          {rel.label}
+                        </span>
+                        <span aria-hidden="true">·</span>
+                        <span>{rel.confidenceLabel}</span>
                       </div>
-                      {item.relevanceLabel && (
-                        <span className="font-semibold text-[#E11D48]">{item.relevanceLabel}</span>
-                      )}
+                      <a
+                        href={article.articleUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="mt-1 inline-flex items-baseline gap-1.5 text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
+                      >
+                        <span>{article.headline}</span>
+                        <ExternalLink className="h-3 w-3 shrink-0 self-center text-[#94A3B8]" />
+                      </a>
                     </div>
-                    <div className="border-t border-[#E5EAF2] pt-1.5 leading-relaxed text-[#475569]">
-                      <span className="font-semibold text-[#182235]">AI summary: </span>
-                      {item.summary}
-                    </div>
-                  </li>
-                ))}
-              </ol>
-            </div>
+                    <span
+                      title={scoreTooltip}
+                      className={`shrink-0 font-mono-tabular text-xs font-semibold ${
+                        intel.tier === 'High'
+                          ? 'text-[#6558F5]'
+                          : intel.tier === 'Medium'
+                            ? 'text-[#334155]'
+                            : 'text-[#64748B]'
+                      }`}
+                    >
+                      {intel.total}/100
+                    </span>
+                  </div>
 
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <div className="font-semibold text-[#182235]">Emerging Trends</div>
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
-                  {activeBriefing.emergingTrends.map((t, i) => (
-                    <li key={i}>{t}</li>
-                  ))}
-                </ul>
-              </div>
-              <div>
-                <div className="font-semibold text-[#182235]">Industry Implications</div>
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
-                  {activeBriefing.industryImplications.map((t, i) => (
-                    <li key={i}>{t}</li>
-                  ))}
-                </ul>
-              </div>
-              <div>
-                <div className="font-semibold text-[#182235]">Company Announcements</div>
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
-                  {activeBriefing.notableCompanyAnnouncements.map((t, i) => (
-                    <li key={i}>{t}</li>
-                  ))}
-                </ul>
-              </div>
-              <div>
-                <div className="font-semibold text-[#182235]">Discussion Questions</div>
-                <ul className="mt-1.5 list-disc space-y-1 pl-4 text-[#475569]">
-                  {activeBriefing.discussionQuestions.map((t, i) => (
-                    <li key={i}>{t}</li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          </div>
+                  <div className="border-t border-[#E5EAF2] pt-2.5 text-xs leading-relaxed text-[#475569] space-y-1.5">
+                    <div>
+                      <span className="font-semibold text-[#182235]">
+                        {isAiSummary ? 'Why it matters (AI assessment): ' : 'Why it matters: '}
+                      </span>
+                      {whySummary}
+                    </div>
+                    <div
+                      title={PARAMOUNT_RELEVANCE_DISCLAIMER}
+                      className="text-[11px] text-[#64748B]"
+                    >
+                      <span className="font-medium text-[#334155]">
+                        Potential Paramount focus areas:{' '}
+                      </span>
+                      {focusDimensions.join(' · ')}
+                      <span className="ml-1.5 italic">(AI-assessed, non-official)</span>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ol>
         )}
-      </div>
+      </section>
 
-      {/* Emerging Trends & Multi-Publisher Signal Clustering */}
-      <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
+      {/* 3. Emerging Trends */}
+      <section className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="font-display text-base font-semibold text-[#182235] inline-flex items-center gap-2">
@@ -393,7 +354,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               Emerging Trends
             </h2>
             <p className="mt-0.5 text-xs text-[#64748B]">
-              Groups multi-publisher coverage into executive themes instead of isolated headlines.
+              Multi-publisher themes gaining coverage (requires 2+ independent sources).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -405,7 +366,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   trendsViewMode === 'signals' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
                 }`}
               >
-                Publisher Signals ({ruleBasedClusters.length})
+                Signals ({ruleBasedClusters.length})
               </button>
               <button
                 type="button"
@@ -414,7 +375,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                   trendsViewMode === 'ai' ? 'bg-white text-[#182235] shadow-sm' : 'text-[#64748B]'
                 }`}
               >
-                AI Trend Synthesis
+                AI Synthesis
               </button>
             </div>
             {canGenerateBriefing && (
@@ -432,8 +393,8 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 {detectingTrends
                   ? 'Detecting…'
                   : activeTrendReport
-                    ? 'Refresh AI Trends'
-                    : 'Detect Trends with AI'}
+                    ? 'Refresh Trends'
+                    : 'Detect Trends'}
               </button>
             )}
           </div>
@@ -444,7 +405,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             <div>
               <strong>Run AI trend detection across recent coverage?</strong>
               <span className="ml-1.5 text-[#475569]">
-                Clusters up to 24 high-signal articles by theme and uses 1 daily workspace AI request.
+                Clusters up to 24 articles and uses 1 daily workspace AI request.
               </span>
             </div>
             <div className="flex items-center gap-2">
@@ -474,70 +435,65 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
 
         {trendsViewMode === 'ai' ? (
           activeTrendReport ? (
-            <div className="space-y-4 border-t border-[#E5EAF2] pt-4 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[#64748B]">
-                <span>
-                  Period: <strong className="text-[#182235]">{activeTrendReport.periodLabel}</strong> ·{' '}
-                  {activeTrendReport.articleCountAnalyzed} articles grouped · AI-generated synthesis (verify via source links)
-                </span>
-                <span className="font-mono-tabular">
-                  Generated {new Date(activeTrendReport.generatedAt).toLocaleString()}
-                </span>
-              </div>
-              <div className="grid gap-4 lg:grid-cols-2">
-                {activeTrendReport.trends.map((trend) => (
-                  <div
-                    key={trend.trendId}
-                    className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-2.5"
-                  >
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <div className="text-sm font-semibold text-[#182235]">{trend.title}</div>
-                        <div className="mt-0.5 text-[11px] text-[#64748B]">
-                          {trend.businessArea} · {trend.publisherCount}{' '}
-                          {trend.publisherCount === 1 ? 'publisher' : 'publishers'} ·{' '}
-                          {trend.articleCount} {trend.articleCount === 1 ? 'article' : 'articles'}
+            (() => {
+              const multiSourceTrends = activeTrendReport.trends.filter(
+                (t) =>
+                  t.classification !== 'single-source-development' &&
+                  t.publisherCount >= 2 &&
+                  t.articleCount >= 2
+              );
+              const singleSourceItems = [
+                ...(activeTrendReport.singleSourceDevelopments || []),
+                ...activeTrendReport.trends.filter(
+                  (t) =>
+                    t.classification === 'single-source-development' ||
+                    t.publisherCount < 2 ||
+                    t.articleCount < 2
+                ),
+              ];
+              return (
+                <div className="space-y-4 border-t border-[#E5EAF2] pt-4 text-xs">
+                  {multiSourceTrends.length === 0 ? (
+                    <p className="text-[#64748B]">
+                      No themes met the multi-publisher threshold (2+ publishers and 2+ articles). Single-source items are noted below.
+                    </p>
+                  ) : (
+                    <div className="grid gap-3 lg:grid-cols-2">
+                      {multiSourceTrends.map((trend) => (
+                        <div
+                          key={trend.trendId}
+                          className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 space-y-1.5"
+                        >
+                          <div className="flex flex-wrap items-baseline justify-between gap-2">
+                            <span className="font-semibold text-[#182235]">{trend.title}</span>
+                            <span className="font-mono-tabular text-[11px] font-semibold text-[#6558F5]">
+                              {trend.confidence ? `${trend.confidence} confidence · ` : ''}
+                              {trend.publisherCount} publishers
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-[#64748B]">
+                            {trend.publishers.join(', ')} · {trend.timeHorizon}
+                          </div>
+                          <p className="leading-relaxed text-[#475569]">{trend.summary}</p>
                         </div>
+                      ))}
+                    </div>
+                  )}
+
+                  {singleSourceItems.length > 0 && (
+                    <div className="border-t border-[#E5EAF2] pt-3">
+                      <div className="text-[11px] font-semibold text-[#64748B]">
+                        Single-source developments (Low confidence, awaiting corroboration):{' '}
+                        {singleSourceItems.map((s) => `${s.title} (${s.publishers.join(', ')})`).join(' · ')}
                       </div>
-                      <span className="text-[11px] font-semibold text-[#6558F5]">
-                        {trend.timeHorizon}
-                      </span>
                     </div>
-                    <p className="leading-relaxed text-[#475569]">{trend.summary}</p>
-                    <div className="text-[11px] text-[#334155]">
-                      <span className="font-semibold text-[#182235]">Why it matters: </span>
-                      {trend.whyItMatters}
-                    </div>
-                    <div className="border-t border-[#E5EAF2] pt-2 space-y-1">
-                      <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
-                        Supporting coverage
-                      </div>
-                      <ul className="space-y-1">
-                        {trend.supportingArticles.map((sa) => (
-                          <li key={sa.sourceArticleId} className="truncate">
-                            <a
-                              href={sa.articleUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="inline-flex max-w-full items-center gap-1 text-[#182235] hover:text-[#6558F5]"
-                            >
-                              <span className="truncate">
-                                <span className="font-medium text-[#64748B]">{sa.publisher}:</span>{' '}
-                                {sa.headline}
-                              </span>
-                              <ExternalLink className="h-3 w-3 shrink-0" />
-                            </a>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
-                ))}
-              </div>
-            </div>
+                  )}
+                </div>
+              );
+            })()
           ) : (
             <p className="border-t border-[#E5EAF2] pt-4 text-xs text-[#64748B]">
-              No AI trend synthesis saved yet. Use <strong>Publisher Signals</strong> for instant zero-cost grouping, or click <strong>Detect Trends with AI</strong> to synthesize themes across supporting coverage.
+              No AI trend synthesis saved yet. Check <strong>Signals</strong> for instant grouping or click <strong>Detect Trends</strong>.
             </p>
           )
         ) : ruleBasedClusters.length === 0 ? (
@@ -545,24 +501,24 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             Collect more recent articles to reveal multi-publisher topic clusters.
           </p>
         ) : (
-          <div className="grid gap-4 border-t border-[#E5EAF2] pt-4 text-xs lg:grid-cols-2">
+          <div className="grid gap-3 border-t border-[#E5EAF2] pt-4 text-xs lg:grid-cols-2">
             {ruleBasedClusters.map((cluster) => (
               <div
                 key={cluster.clusterId}
-                className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-4 space-y-2"
+                className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 space-y-1.5"
               >
                 <div className="flex flex-wrap items-baseline justify-between gap-2">
-                  <div className="text-sm font-semibold text-[#182235]">{cluster.title}</div>
-                  <div className="font-mono-tabular text-[11px] font-semibold text-[#6558F5]">
-                    {cluster.publisherCount} {cluster.publisherCount === 1 ? 'publisher' : 'publishers'} ·{' '}
-                    {cluster.articleCount} {cluster.articleCount === 1 ? 'story' : 'stories'}
-                  </div>
+                  <span className="font-semibold text-[#182235]">{cluster.title}</span>
+                  <span className="font-mono-tabular text-[11px] font-semibold text-[#6558F5]">
+                    {cluster.confidence ? `${cluster.confidence} · ` : ''}
+                    {cluster.publisherCount} publishers · {cluster.articleCount} stories
+                  </span>
                 </div>
                 <div className="text-[11px] text-[#64748B]">
-                  Sources: {cluster.publishers.join(', ')}
+                  {cluster.publishers.join(', ')}
                 </div>
-                <ul className="border-t border-[#E5EAF2] pt-2 space-y-1">
-                  {cluster.articles.slice(0, 4).map((sa) => (
+                <ul className="space-y-1 pt-1">
+                  {cluster.articles.slice(0, 2).map((sa) => (
                     <li key={sa.sourceArticleId} className="truncate">
                       <a
                         href={sa.articleUrl}
@@ -570,10 +526,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                         rel="noreferrer"
                         className="inline-flex max-w-full items-center gap-1 text-[#182235] hover:text-[#6558F5]"
                       >
-                        <span className="truncate">
-                          <span className="font-medium text-[#64748B]">{sa.publisher}:</span>{' '}
-                          {sa.headline}
-                        </span>
+                        <span className="truncate">{sa.headline}</span>
                         <ExternalLink className="h-3 w-3 shrink-0" />
                       </a>
                     </li>
@@ -583,89 +536,46 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
             ))}
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Top Developments (with Relevance & Confidence) */}
-      <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h2 className="font-display text-base font-semibold text-[#182235]">
-            Top Developments
-          </h2>
-          <span className="text-xs text-[#64748B]">
-            Ranked by priority with industry relevance &amp; match confidence
-          </span>
-        </div>
+      {/* 4. Discussion Topics & 30-Minute Executive Discussion Pack */}
+      <section className="space-y-4">
+        <ExecutiveDiscussionPackCard
+          pack={activePack}
+          canGenerate={canGenerateBriefing}
+          hasEnoughArticles={archive.length >= 3}
+          isGenerating={generatingPack}
+          error={packError}
+          aiUsage={effectiveUsage}
+          onGenerate={handleGeneratePack}
+          compact
+        />
 
-        {recentHighPriority.length === 0 ? (
-          <div className="mt-4 rounded-lg border border-dashed border-[#CBD5E1] bg-[#F8FAFC] p-8 text-center">
-            <p className="text-sm font-medium text-[#182235]">No intelligence articles collected yet</p>
-            <p className="mt-1 text-xs text-[#64748B]">
-              Run a live collection across your verified RSS, Atom, and arXiv sources to populate your archive.
-            </p>
-            <button
-              type="button"
-              onClick={onRunCollection}
-              disabled={isCollecting}
-              className="mt-4 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6]"
-            >
-              {isCollecting ? 'Collecting Feeds…' : 'Run Collection Now'}
-            </button>
-          </div>
-        ) : (
-          <div className="mt-4 divide-y divide-[#E5EAF2]">
-            {recentHighPriority.map((article) => {
-              const rel = computeIndustryRelevance(article);
-              return (
-                <div key={article.articleId} className="py-3.5 first:pt-0 last:pb-0">
-                  <a
-                    href={article.articleUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex items-baseline gap-1.5 text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
-                  >
-                    <span>{article.headline}</span>
-                    <ExternalLink className="h-3 w-3 shrink-0 self-center text-[#94A3B8]" />
-                  </a>
-                  <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
-                    <span className="font-medium text-[#334155]">{article.publisher}</span>
-                    <span aria-hidden="true">·</span>
-                    <span
-                      title={rel.note}
-                      className={`font-semibold ${
-                        rel.level === 'High'
-                          ? 'text-[#E11D48]'
-                          : rel.level === 'Medium'
-                            ? 'text-[#6558F5]'
-                            : 'text-[#64748B]'
-                      }`}
-                    >
-                      {rel.label}
-                    </span>
-                    <span aria-hidden="true">·</span>
-                    <span className="text-[#475569]">{rel.confidenceLabel}</span>
-                    <span aria-hidden="true">·</span>
-                    <span className="font-mono-tabular">
-                      {new Date(article.publicationDate).toLocaleDateString()}
-                    </span>
-                  </div>
-                </div>
-              );
-            })}
+        {!activePack && fallbackQuestions.length > 0 && (
+          <div className="rounded-xl border border-[#E5EAF2] bg-white p-5 space-y-2">
+            <h3 className="font-display text-sm font-semibold text-[#182235]">
+              Discussion Topics from Weekly Briefing
+            </h3>
+            <ul className="list-disc space-y-1.5 pl-5 text-xs text-[#334155]">
+              {fallbackQuestions.map((q, idx) => (
+                <li key={idx}>{q}</li>
+              ))}
+            </ul>
           </div>
         )}
-      </div>
+      </section>
 
-      {/* Collapsible Archive, Schedule & Distribution Details */}
+      {/* Collapsible Secondary Reports, KPIs & Operations */}
       <div className="rounded-xl border border-[#E5EAF2] bg-white">
         <button
           type="button"
           onClick={() => setShowDetails((prev) => !prev)}
           aria-expanded={showDetails}
-          className="flex w-full items-center justify-between px-5 py-3.5 text-left text-xs font-semibold text-[#334155] hover:bg-slate-50 rounded-xl"
+          className="flex w-full items-center justify-between rounded-xl px-5 py-3.5 text-left text-xs font-semibold text-[#334155] hover:bg-slate-50"
         >
           <span>
-            Archive, Schedule &amp; Source Details ({stats.totalArchived} archived ·{' '}
-            {settings.automationActive ? 'Daily trigger active' : 'Trigger paused'})
+            Detailed Briefing, Metrics &amp; Operations ({stats.totalArchived} archived ·{' '}
+            {stats.healthySourcesCount}/{stats.activeSourcesCount} sources valid)
           </span>
           {showDetails ? (
             <ChevronUp className="h-4 w-4 text-[#64748B]" />
@@ -675,8 +585,170 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
         </button>
 
         {showDetails && (
-          <div className="space-y-5 border-t border-[#E5EAF2] p-5 text-xs">
-            <div className="grid gap-4 sm:grid-cols-3">
+          <div className="space-y-6 border-t border-[#E5EAF2] p-5 text-xs">
+            {/* KPI Strip */}
+            <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-3">
+                <div className="text-[11px] font-medium text-[#64748B]">New (Last 24h)</div>
+                <div className="font-mono-tabular mt-1 text-xl font-bold text-[#182235]">
+                  {stats.collectedToday}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-3">
+                <div className="text-[11px] font-medium text-[#64748B]">Media &amp; Studios</div>
+                <div className="font-mono-tabular mt-1 text-xl font-bold text-[#E11D48]">
+                  {stats.mediaEntertainment + stats.majorStudios}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-3">
+                <div className="text-[11px] font-medium text-[#64748B]">Saved Insights</div>
+                <div className="font-mono-tabular mt-1 text-xl font-bold text-[#182235]">
+                  {weeklyInsights.length}
+                </div>
+              </div>
+              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-3">
+                <div className="text-[11px] font-medium text-[#64748B]">Healthy Sources</div>
+                <div className="font-mono-tabular mt-1 text-xl font-bold text-[#182235]">
+                  {stats.healthySourcesCount}/{stats.activeSourcesCount}
+                </div>
+              </div>
+            </div>
+
+            {/* AI Usage Summary */}
+            {effectiveUsage && (
+              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3.5 py-2.5 font-mono-tabular text-[11px] text-[#475569]">
+                AI usage today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} workspace runs
+                {(effectiveUsage.failedRequests || 0) > 0
+                  ? ` (${effectiveUsage.failedRequests} failed)`
+                  : ''}
+                {' · '}Your quota: {effectiveUsage.userRequestsToday}/{effectiveUsage.maxDailyUserRequests}
+                {' · '}Est. ${effectiveUsage.estimatedCostUsd.toFixed(4)} / ${effectiveUsage.dailyBudgetUsd.toFixed(2)}
+                {(effectiveUsage.unknownCostRequests || 0) > 0
+                  ? ` (${effectiveUsage.unknownCostRequests} cost unknown)`
+                  : effectiveUsage.tokensEstimated
+                    ? ' (est. tokens)'
+                    : ''}
+              </div>
+            )}
+
+            {/* Weekly Executive Briefing */}
+            <div className="space-y-3 border-t border-[#E5EAF2] pt-4">
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div>
+                  <h3 className="font-semibold text-[#182235]">Weekly Executive Briefing</h3>
+                  <p className="mt-0.5 text-[#64748B]">
+                    Compiles up to 5 source-linked developments, trends, implications, announcements, and discussion prompts.
+                  </p>
+                </div>
+                {canGenerateBriefing && (
+                  <button
+                    type="button"
+                    onClick={() => setConfirmBriefing(true)}
+                    disabled={generatingBriefing || archive.length === 0 || Boolean(effectiveUsage?.budgetExceeded)}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#6558F5]/30 bg-[#F5F4FF] px-3 py-1.5 font-semibold text-[#6558F5] hover:bg-indigo-100 disabled:opacity-50"
+                  >
+                    {generatingBriefing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="h-3.5 w-3.5" />
+                    )}
+                    {generatingBriefing
+                      ? 'Generating…'
+                      : activeBriefing
+                        ? 'Regenerate Briefing'
+                        : 'Generate Weekly Briefing'}
+                  </button>
+                )}
+              </div>
+
+              {confirmBriefing && !generatingBriefing && (
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-[#6558F5]/30 bg-[#F5F4FF] px-3.5 py-2.5 text-[#182235]">
+                  <span>Generate a new Weekly Executive Briefing? Uses 1 daily workspace AI request.</span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setConfirmBriefing(false)}
+                      className="rounded-md border border-[#E5EAF2] bg-white px-2.5 py-1 font-medium text-[#334155]"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleGenerateBriefing}
+                      className="rounded-md bg-[#6558F5] px-2.5 py-1 font-semibold text-white"
+                    >
+                      Confirm
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {briefingError && (
+                <div className="rounded-lg border border-[#DC5555]/30 bg-red-50 px-3.5 py-2 text-[#991B1B]">
+                  {briefingError}
+                </div>
+              )}
+
+              {activeBriefing ? (
+                <div className="space-y-3">
+                  <div className="text-[#64748B]">
+                    Period: <strong className="text-[#182235]">{activeBriefing.periodLabel}</strong> ·{' '}
+                    {activeBriefing.articleCountAnalyzed} articles reviewed · AI-generated interpretation
+                  </div>
+                  <ol className="space-y-2">
+                    {activeBriefing.fiveImportantDevelopments.map((item, idx) => (
+                      <li
+                        key={item.sourceArticleId || `${idx}-${item.headline}`}
+                        className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-3 py-2 space-y-1"
+                      >
+                        <a
+                          href={item.articleUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-baseline gap-1 font-semibold text-[#182235] hover:text-[#6558F5]"
+                        >
+                          <span>
+                            {idx + 1}. {item.headline} ({item.publisher})
+                          </span>
+                          <ExternalLink className="h-3 w-3 shrink-0 self-center" />
+                        </a>
+                        <div className="text-[#475569]">{item.summary}</div>
+                      </li>
+                    ))}
+                  </ol>
+                </div>
+              ) : (
+                <p className="text-[#64748B]">No weekly executive briefing generated yet.</p>
+              )}
+            </div>
+
+            {/* More Ranked Developments */}
+            {additionalDevelopments.length > 0 && (
+              <div className="space-y-2 border-t border-[#E5EAF2] pt-4">
+                <h3 className="font-semibold text-[#182235]">More Ranked Developments</h3>
+                <ul className="divide-y divide-[#F1F5F9]">
+                  {additionalDevelopments.map(({ article, intel }) => (
+                    <li key={article.articleId} className="flex items-baseline justify-between gap-3 py-2">
+                      <a
+                        href={article.articleUrl}
+                        target="_blank"
+                        rel="noreferrer"
+                        className="truncate text-[#182235] hover:text-[#6558F5]"
+                      >
+                        {article.headline}{' '}
+                        <span className="text-[#64748B]">— {article.publisher}</span>
+                      </a>
+                      <span className="shrink-0 font-mono-tabular font-semibold text-[#64748B]">
+                        {intel.total}/100
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {/* Schedule & Source Operations */}
+            <div className="grid gap-4 border-t border-[#E5EAF2] pt-4 sm:grid-cols-3">
               <div>
                 <div className="text-[#64748B]">Last Collection Run</div>
                 <div className="font-mono-tabular mt-1 font-semibold text-[#182235]">
@@ -716,6 +788,7 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
               </div>
             </div>
 
+            {/* Category & Media Relevance Breakdown */}
             <div className="grid gap-6 border-t border-[#E5EAF2] pt-4 lg:grid-cols-2">
               <div>
                 <div className="font-semibold text-[#182235]">Media Relevance Distribution</div>
@@ -724,24 +797,11 @@ export const OverviewDashboard: React.FC<OverviewDashboardProps> = ({
                 ) : (
                   <div className="mt-3 space-y-2.5">
                     {[
-                      {
-                        label: 'High Media Relevance (70–100)',
-                        count: stats.mediaBuckets.high,
-                        color: '#E11D48',
-                      },
-                      {
-                        label: 'Moderate Media Relevance (40–69)',
-                        count: stats.mediaBuckets.medium,
-                        color: '#6558F5',
-                      },
-                      {
-                        label: 'General AI (0–39)',
-                        count: stats.mediaBuckets.low,
-                        color: '#94A3B8',
-                      },
+                      { label: 'High Media Relevance (70–100)', count: stats.mediaBuckets.high, color: '#E11D48' },
+                      { label: 'Moderate Media Relevance (40–69)', count: stats.mediaBuckets.medium, color: '#6558F5' },
+                      { label: 'General AI (0–39)', count: stats.mediaBuckets.low, color: '#94A3B8' },
                     ].map((row) => {
-                      const pct =
-                        archive.length > 0 ? Math.round((row.count / archive.length) * 100) : 0;
+                      const pct = archive.length > 0 ? Math.round((row.count / archive.length) * 100) : 0;
                       return (
                         <div key={row.label}>
                           <div className="flex justify-between text-[#334155]">

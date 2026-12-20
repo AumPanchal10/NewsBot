@@ -2,6 +2,7 @@ import type {
   ArticleRecord,
   IndustryRelevanceArea,
   IndustryRelevanceInfo,
+  IntelligenceScoreResult,
   RelevanceConfidence,
   RuleBasedTrendCluster,
 } from './types.ts';
@@ -410,15 +411,101 @@ function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+export function computeTrendConfidence(params: {
+  articleCount: number;
+  publisherCount: number;
+  publicationDates: string[];
+  nowMs?: number;
+}): {
+  classification: 'multi-publisher-trend' | 'single-source-development';
+  confidence: RelevanceConfidence;
+  confidenceScore: number;
+  confidenceReason: string;
+} {
+  const nowMs = params.nowMs ?? Date.now();
+  const isMultiSource = params.publisherCount >= 2 && params.articleCount >= 2;
+  const classification = isMultiSource ? 'multi-publisher-trend' : 'single-source-development';
+
+  // 1. Source diversity (up to 45 pts)
+  const diversityScore =
+    params.publisherCount >= 4
+      ? 45
+      : params.publisherCount === 3
+        ? 36
+        : params.publisherCount === 2
+          ? 25
+          : 10;
+
+  // 2. Coverage volume (up to 30 pts)
+  const coverageScore =
+    params.articleCount >= 4
+      ? 30
+      : params.articleCount === 3
+        ? 22
+        : params.articleCount === 2
+          ? 15
+          : 6;
+
+  // 3. Recency of newest supporting article (up to 25 pts)
+  let newestMs = -Infinity;
+  for (const raw of params.publicationDates) {
+    const parsed = Date.parse(raw);
+    if (Number.isFinite(parsed) && parsed > newestMs) {
+      newestMs = parsed;
+    }
+  }
+  let recencyScore = 5;
+  let recencyLabel = 'older than 7d';
+  if (Number.isFinite(newestMs) && newestMs > 0) {
+    const ageHours = Math.max(0, (nowMs - newestMs) / (3600 * 1000));
+    if (ageHours <= 48) {
+      recencyScore = 25;
+      recencyLabel = 'latest within 48h';
+    } else if (ageHours <= 96) {
+      recencyScore = 18;
+      recencyLabel = 'latest within 4d';
+    } else if (ageHours <= 168) {
+      recencyScore = 12;
+      recencyLabel = 'latest within 7d';
+    }
+  }
+
+  const rawScore = diversityScore + coverageScore + recencyScore;
+  // Single-source items are always capped at Low confidence so they are never overstated as trends
+  const confidenceScore = isMultiSource ? Math.min(100, rawScore) : Math.min(49, rawScore);
+  const confidence: RelevanceConfidence = !isMultiSource
+    ? 'Low'
+    : confidenceScore >= 72
+      ? 'High'
+      : confidenceScore >= 50
+        ? 'Medium'
+        : 'Low';
+
+  const pubLabel = `${params.publisherCount} ${params.publisherCount === 1 ? 'publisher' : 'publishers'}`;
+  const artLabel = `${params.articleCount} ${params.articleCount === 1 ? 'article' : 'articles'}`;
+  const confidenceReason = isMultiSource
+    ? `${pubLabel} · ${artLabel} · ${recencyLabel}`
+    : `Single publisher only · ${artLabel} · ${recencyLabel}`;
+
+  return { classification, confidence, confidenceScore, confidenceReason };
+}
+
 /**
  * Deterministic Stage 1 trend grouping across distinct publishers so users
  * immediately see emerging multi-source coverage at zero AI cost.
  */
 export function detectRuleBasedTrends(
   articles: ArticleRecord[],
-  options: { minArticles?: number; maxClusters?: number; maxPerCluster?: number } = {}
+  options: {
+    minArticles?: number;
+    minPublishers?: number;
+    maxClusters?: number;
+    maxPerCluster?: number;
+    nowMs?: number;
+  } = {}
 ): RuleBasedTrendCluster[] {
   const minArticles = options.minArticles ?? 2;
+  const minPublishers = options.minPublishers ?? 2;
   const maxClusters = options.maxClusters ?? 6;
   const maxPerCluster = options.maxPerCluster ?? 5;
 
@@ -456,8 +543,24 @@ export function detectRuleBasedTrends(
           (a.priorityScore + a.mediaRelevanceScore * 0.4)
       );
 
-    const publishers = [...new Set(unique.map((a) => a.publisher).filter(Boolean))];
-    if (unique.length < minArticles) continue;
+    // Count distinct publishers case-insensitively while preserving display casing
+    const publisherMap = new Map<string, string>();
+    for (const art of unique) {
+      const display = (art.publisher || '').trim();
+      const key = display.toLowerCase();
+      if (key && !publisherMap.has(key)) {
+        publisherMap.set(key, display);
+      }
+    }
+    const publishers = [...publisherMap.values()];
+    if (unique.length < minArticles || publishers.length < minPublishers) continue;
+
+    const scoring = computeTrendConfidence({
+      articleCount: unique.length,
+      publisherCount: publishers.length,
+      publicationDates: unique.map((a) => a.publicationDate),
+      nowMs: options.nowMs,
+    });
 
     clusters.push({
       clusterId: def.clusterId,
@@ -473,10 +576,206 @@ export function detectRuleBasedTrends(
         articleUrl: a.articleUrl,
         publicationDate: a.publicationDate,
       })),
+      ...scoring,
     });
   }
 
   return clusters
-    .sort((a, b) => b.publisherCount - a.publisherCount || b.articleCount - a.articleCount)
+    .sort(
+      (a, b) =>
+        b.publisherCount - a.publisherCount ||
+        (b.confidenceScore || 0) - (a.confidenceScore || 0) ||
+        b.articleCount - a.articleCount
+    )
     .slice(0, maxClusters);
 }
+
+/**
+ * Illustrative weights for prioritizing Media & Entertainment intelligence.
+ * These are transparent heuristic weights, not empirically validated predictive performance.
+ */
+export const INTELLIGENCE_SCORE_WEIGHTS = {
+  businessRelevance: 0.35,
+  industryImpact: 0.25,
+  sourceCredibility: 0.2,
+  recency: 0.1,
+  strategicOpportunity: 0.1,
+} as const;
+
+const AREA_OPPORTUNITY_BASE: Record<IndustryRelevanceArea, number> = {
+  localization: 86,
+  production: 86,
+  advertising: 80,
+  streaming: 80,
+  discovery: 74,
+  infrastructure: 70,
+  studios: 64,
+  research: 50,
+  technology: 45,
+};
+
+function clampScore(value: number): number {
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+/**
+ * Computes a consistent 0-100 M&E Intelligence Score to prioritize stories by
+ * business relevance, industry impact, source credibility, recency, and opportunity.
+ */
+export function computeIntelligenceScore(
+  article: ArticleRecord,
+  nowMs = Date.now()
+): IntelligenceScoreResult {
+  const stage1 = computeIndustryRelevance(article);
+  const stage2 = article.aiAnalysis?.relevanceAssessment;
+
+  // 1. Business relevance (35%)
+  let businessRelevance: number;
+  if (stage2) {
+    const levelBase = stage2.level === 'High' ? 92 : stage2.level === 'Medium' ? 62 : 28;
+    const confAdj = stage2.confidence === 'High' ? 6 : stage2.confidence === 'Medium' ? 0 : -8;
+    businessRelevance = clampScore(levelBase + confAdj);
+  } else {
+    const levelBase = stage1.level === 'High' ? 80 : stage1.level === 'Medium' ? 54 : 26;
+    const confAdj = stage1.confidence === 'High' ? 12 : stage1.confidence === 'Medium' ? 2 : -10;
+    const mediaBlend = Math.max(0, Math.min(100, article.mediaRelevanceScore || 0));
+    businessRelevance = clampScore((levelBase + confAdj) * 0.65 + mediaBlend * 0.35);
+  }
+
+  // 2. Industry impact (25%)
+  const priorityBase = Math.max(0, Math.min(100, article.priorityScore || 0));
+  const categoryBoost =
+    article.primaryCategory === 'Media & Entertainment AI'
+      ? 10
+      : article.primaryCategory === 'Major Studios & Entertainment Giants'
+        ? 8
+        : article.primaryCategory === 'AI Companies & Labs'
+          ? 4
+          : 0;
+  const corroborationBoost = Math.min(12, (article.relatedCoverage?.length || 0) * 4);
+  const industryImpact = clampScore(priorityBase * 0.8 + categoryBoost + corroborationBoost);
+
+  // 3. Source credibility (20%)
+  const tierBase = article.sourceTier === 1 ? 92 : article.sourceTier === 2 ? 72 : 46;
+  const credibilityCorroboration = Math.min(8, (article.relatedCoverage?.length || 0) * 4);
+  const sourceCredibility = clampScore(tierBase + credibilityCorroboration);
+
+  // 4. Recency (10%)
+  const pubMs = Date.parse(article.publicationDate);
+  let recency = 30;
+  if (Number.isFinite(pubMs) && pubMs > 0) {
+    const ageHours = Math.max(0, (nowMs - pubMs) / (3600 * 1000));
+    if (ageHours <= 24) recency = 100;
+    else if (ageHours <= 48) recency = 86;
+    else if (ageHours <= 72) recency = 72;
+    else if (ageHours <= 168) recency = 52;
+    else if (ageHours <= 336) recency = 32;
+    else recency = 16;
+  }
+
+  // 5. Strategic opportunity (10%)
+  const opp = article.aiAnalysis?.opportunityRiskAssessment;
+  let strategicOpportunity: number;
+  if (opp) {
+    const horizonScore =
+      opp.timeHorizon === 'Immediate' ? 92 : opp.timeHorizon === 'Medium-term' ? 76 : 58;
+    const bonus = opp.businessOpportunity.trim().length > 12 ? 6 : 0;
+    strategicOpportunity = clampScore(horizonScore + bonus);
+  } else {
+    const base = AREA_OPPORTUNITY_BASE[stage1.area] ?? 50;
+    const confAdj = stage1.confidence === 'Low' ? -15 : stage1.confidence === 'High' ? 6 : 0;
+    strategicOpportunity = clampScore(base + confAdj);
+  }
+
+  const total = clampScore(
+    businessRelevance * INTELLIGENCE_SCORE_WEIGHTS.businessRelevance +
+      industryImpact * INTELLIGENCE_SCORE_WEIGHTS.industryImpact +
+      sourceCredibility * INTELLIGENCE_SCORE_WEIGHTS.sourceCredibility +
+      recency * INTELLIGENCE_SCORE_WEIGHTS.recency +
+      strategicOpportunity * INTELLIGENCE_SCORE_WEIGHTS.strategicOpportunity
+  );
+
+  const tier: IntelligenceScoreResult['tier'] =
+    total >= 75 ? 'High' : total >= 55 ? 'Medium' : 'Low';
+
+  return {
+    total,
+    tier,
+    breakdown: {
+      businessRelevance,
+      industryImpact,
+      sourceCredibility,
+      recency,
+      strategicOpportunity,
+    },
+    weightsNote: 'Illustrative weights: 35% relevance · 25% impact · 20% credibility · 10% recency · 10% opportunity (not validated predictive scoring)',
+  };
+}
+
+export const PARAMOUNT_RELEVANCE_DISCLAIMER =
+  'AI-assessed potential implication — not an official Paramount initiative or confirmed internal opportunity.';
+
+export const PARAMOUNT_DIMENSIONS: ReadonlyArray<{
+  key: 'streaming' | 'contentProduction' | 'advertising' | 'localization' | 'contentIntelligence' | 'infrastructure';
+  label: string;
+  question: string;
+}> = [
+  {
+    key: 'streaming',
+    label: 'Streaming',
+    question: 'Could this improve streaming discovery or retention?',
+  },
+  {
+    key: 'contentProduction',
+    label: 'Content production',
+    question: 'Could it reduce production or post-production effort?',
+  },
+  {
+    key: 'advertising',
+    label: 'Advertising',
+    question: 'Could it improve CTV advertising and monetization?',
+  },
+  {
+    key: 'localization',
+    label: 'Localization',
+    question: 'Could it accelerate dubbing and international distribution?',
+  },
+  {
+    key: 'contentIntelligence',
+    label: 'Content intelligence',
+    question: 'Could it improve metadata, archives or content discovery?',
+  },
+  {
+    key: 'infrastructure',
+    label: 'Infrastructure',
+    question: 'Could it reduce cloud, storage or AI inference costs?',
+  },
+];
+
+const AREA_TO_PARAMOUNT_KEYS: Record<
+  IndustryRelevanceArea,
+  Array<'streaming' | 'contentProduction' | 'advertising' | 'localization' | 'contentIntelligence' | 'infrastructure'>
+> = {
+  streaming: ['streaming', 'contentIntelligence'],
+  production: ['contentProduction', 'infrastructure'],
+  advertising: ['advertising', 'streaming'],
+  localization: ['localization', 'streaming'],
+  discovery: ['contentIntelligence', 'streaming'],
+  infrastructure: ['infrastructure', 'contentProduction'],
+  studios: ['contentProduction', 'streaming'],
+  research: ['infrastructure', 'contentIntelligence'],
+  technology: ['infrastructure', 'contentProduction'],
+};
+
+/**
+ * Returns up to 2 relevant Paramount assessment dimension labels for quick
+ * executive scanning on Today before a full Stage 2 AI analysis has been run.
+ */
+export function getParamountFocusDimensions(article: ArticleRecord): string[] {
+  const stage1 = computeIndustryRelevance(article);
+  const keys = AREA_TO_PARAMOUNT_KEYS[stage1.area] || ['streaming'];
+  return keys
+    .map((k) => PARAMOUNT_DIMENSIONS.find((d) => d.key === k)?.label)
+    .filter((label): label is string => Boolean(label));
+}
+

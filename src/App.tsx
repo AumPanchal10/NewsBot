@@ -516,6 +516,7 @@ export default function App() {
                     weeklyInsights={state.weeklyInsights}
                     weeklyBriefings={state.weeklyBriefings || []}
                     trendReports={state.trendReports || []}
+                    discussionPacks={state.discussionPacks || []}
                     canGenerateBriefing={(state.role || 'admin') !== 'viewer'}
                     aiUsage={state.aiUsage}
                     isCollecting={isCollecting}
@@ -613,6 +614,7 @@ export default function App() {
                 aiUsage={state.aiUsage}
                 mode="insights"
                 discussionQuestions={state.weeklyBriefings?.[0]?.discussionQuestions || []}
+                discussionPacks={state.discussionPacks || []}
                 onRefresh={refreshState}
                 onNotify={notify}
               />

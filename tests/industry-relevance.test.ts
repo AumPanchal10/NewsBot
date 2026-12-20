@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { computeIndustryRelevance, detectRuleBasedTrends } from '../src/shared/industryRelevance.ts';
+import {
+  INTELLIGENCE_SCORE_WEIGHTS,
+  computeIndustryRelevance,
+  computeIntelligenceScore,
+  detectRuleBasedTrends,
+} from '../src/shared/industryRelevance.ts';
 import type { ArticleRecord } from '../src/shared/types.ts';
 
 function makeTrendArticle(overrides: Partial<ArticleRecord> = {}): ArticleRecord {
@@ -135,9 +140,72 @@ describe('Rule-based multi-publisher trend grouping', () => {
     const clusters = detectRuleBasedTrends(articles, { minArticles: 2 });
     assert.equal(clusters.length, 1);
     assert.equal(clusters[0].clusterId, 'automated-dubbing');
+    assert.equal(clusters[0].classification, 'multi-publisher-trend');
     assert.equal(clusters[0].articleCount, 2);
     assert.equal(clusters[0].publisherCount, 2);
     assert.deepEqual(clusters[0].publishers, ['Variety', 'TechCrunch']);
+    assert.ok(clusters[0].confidence);
+
+    // Same publisher writing twice should NOT produce a multi-publisher cluster
+    const samePublisherOnly = [
+      makeTrendArticle({
+        articleId: 'SP1',
+        headline: 'Automated dubbing pilot part one',
+        publisher: 'Variety',
+        articleUrl: 'https://variety.example.com/sp1',
+      }),
+      makeTrendArticle({
+        articleId: 'SP2',
+        headline: 'Automated dubbing pilot part two',
+        publisher: ' variety ',
+        articleUrl: 'https://variety.example.com/sp2',
+      }),
+    ];
+    assert.equal(detectRuleBasedTrends(samePublisherOnly).length, 0);
+  });
+});
+
+describe('M&E Intelligence Score prioritization', () => {
+  it('sums illustrative weights to 100% and prioritizes high-credibility recent M&E workflow news over incidental mentions', () => {
+    const weightSum = Object.values(INTELLIGENCE_SCORE_WEIGHTS).reduce((a, b) => a + b, 0);
+    assert.equal(Number(weightSum.toFixed(6)), 1);
+
+    const nowMs = Date.parse('2026-12-19T12:00:00.000Z');
+    const strong = makeTrendArticle({
+      articleId: 'INTEL-HIGH',
+      headline: 'Global studio launches automated dubbing & localization workflow for streaming',
+      description: 'Reduces multi-language turnaround across Tier 1 streaming regions.',
+      primaryCategory: 'Media & Entertainment AI',
+      mediaRelevanceScore: 95,
+      priorityScore: 92,
+      sourceTier: 1,
+      publicationDate: '2026-12-19T06:00:00.000Z',
+      relatedCoverage: [
+        { publisher: 'TechCrunch', url: 'https://tc.example.com/1', sourceTier: 1 },
+        { publisher: 'Variety', url: 'https://variety.example.com/1', sourceTier: 1 },
+      ],
+    });
+    const incidental = makeTrendArticle({
+      articleId: 'INTEL-LOW',
+      headline: 'Disney and Netflix shares dip slightly on macro rates',
+      description: 'Investors react to bond yields with no AI workflow impact.',
+      primaryCategory: 'Global AI & Technology News',
+      mediaRelevanceScore: 45,
+      priorityScore: 30,
+      sourceTier: 3,
+      publicationDate: '2026-12-01T00:00:00.000Z',
+      relatedCoverage: [],
+    });
+
+    const strongScore = computeIntelligenceScore(strong, nowMs);
+    const incidentalScore = computeIntelligenceScore(incidental, nowMs);
+
+    assert.ok(strongScore.total >= 75 && strongScore.total <= 100);
+    assert.equal(strongScore.tier, 'High');
+    assert.ok(incidentalScore.total >= 0 && incidentalScore.total < strongScore.total);
+    assert.ok(strongScore.breakdown.sourceCredibility > incidentalScore.breakdown.sourceCredibility);
+    assert.ok(strongScore.breakdown.recency > incidentalScore.breakdown.recency);
+    assert.ok(strongScore.weightsNote.toLowerCase().includes('illustrative'));
   });
 });
 

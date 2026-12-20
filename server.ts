@@ -8,6 +8,7 @@ import {
   AiInsightError,
   analyzeArticleWithGemini,
   detectTrendsWithGemini,
+  generateDiscussionPackWithGemini,
   generateWeeklyBriefingWithGemini,
   isGeminiConfigured,
 } from './src/server/aiInsights.ts';
@@ -40,7 +41,6 @@ import {
 import {
   buildWorkspaceMemberViews,
   checkDurableRateLimit,
-  checkWorkspaceAiQuota,
   createWorkspaceRecord,
   findUserByEmail,
   findUserById,
@@ -49,9 +49,10 @@ import {
   linkUserMembershipAndEnsureWorkspace,
   loadDatabase,
   mutateDatabase,
-  recordWorkspaceAiFailure,
-  recordWorkspaceAiUsage,
+  releaseWorkspaceAiReservation,
+  reserveWorkspaceAiQuota,
   resolveWorkspaceForSession,
+  settleWorkspaceAiReservation,
   type AuthAccountRecord,
   type PersistentDatabase,
   type WorkspaceRecord,
@@ -85,13 +86,24 @@ function getSafeBaseUrl(req: express.Request): string {
   });
 }
 
-// Deduplicate concurrent AI generation requests for the same article/workspace
+/**
+ * Single-instance coordination boundary:
+ * The app currently runs on a single instance without Redis. Before deploying
+ * multiple independent replicas, migrate all 5 primitives below to Firestore
+ * transactions or another shared transactional store:
+ *   1. AI request reservations (reserve/settle/release in storage.ts)
+ *   2. Daily AI quotas (workspace + per-user counters/budgets)
+ *   3. Request deduplication (the inFlight* maps below)
+ *   4. Workspace-level collection/delivery locks
+ *   5. Rate-limit counters (checkRateLimit -> checkDurableRateLimit)
+ */
+// Deduplicate concurrent AI generation requests for the same article/workspace (process-local)
 const inFlightArticleAnalyses = new Map<
   string,
   Promise<{
     articleId: string;
     aiAnalysis: Awaited<ReturnType<typeof analyzeArticleWithGemini>>['analysis'];
-    aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
+    aiUsage: Awaited<ReturnType<typeof settleWorkspaceAiReservation>>;
   }>
 >();
 
@@ -100,7 +112,7 @@ const inFlightWeeklyBriefings = new Map<
   Promise<{
     briefing: Awaited<ReturnType<typeof generateWeeklyBriefingWithGemini>>['briefing'];
     briefings: NonNullable<WorkspaceRecord['weeklyBriefings']>;
-    aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
+    aiUsage: Awaited<ReturnType<typeof settleWorkspaceAiReservation>>;
   }>
 >();
 
@@ -109,7 +121,16 @@ const inFlightTrendReports = new Map<
   Promise<{
     report: Awaited<ReturnType<typeof detectTrendsWithGemini>>['report'];
     reports: NonNullable<WorkspaceRecord['trendReports']>;
-    aiUsage: Awaited<ReturnType<typeof recordWorkspaceAiUsage>>;
+    aiUsage: Awaited<ReturnType<typeof settleWorkspaceAiReservation>>;
+  }>
+>();
+
+const inFlightDiscussionPacks = new Map<
+  string,
+  Promise<{
+    pack: Awaited<ReturnType<typeof generateDiscussionPackWithGemini>>['pack'];
+    packs: NonNullable<WorkspaceRecord['discussionPacks']>;
+    aiUsage: Awaited<ReturnType<typeof settleWorkspaceAiReservation>>;
   }>
 >();
 
@@ -957,6 +978,7 @@ async function startServer() {
         weeklyInsights: ctx.workspace.weeklyInsights,
         weeklyBriefings: ctx.workspace.weeklyBriefings || [],
         trendReports: ctx.workspace.trendReports || [],
+        discussionPacks: ctx.workspace.discussionPacks || [],
         isCollecting: isCollectionLocked(ctx.workspace.workspaceId),
         activeWorkspaceId: ctx.workspace.workspaceId,
         activeWorkspaceName: ctx.workspace.name,
@@ -1266,11 +1288,6 @@ async function startServer() {
         });
       }
 
-      const quota = checkWorkspaceAiQuota(ctx.workspace, ctx.account.userId);
-      if (!quota.allowed) {
-        return res.status(429).json({ error: quota.reason, aiUsage: quota.summary });
-      }
-
       const userAllowed = await checkRateLimit(
         `ai-article-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
         12,
@@ -1279,7 +1296,8 @@ async function startServer() {
       if (!userAllowed) {
         return res.status(429).json({
           error: 'Too many AI analysis requests from your account right now. Please wait a few minutes.',
-          aiUsage: quota.summary,
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
         });
       }
 
@@ -1291,13 +1309,48 @@ async function startServer() {
       if (!wsAllowed) {
         return res.status(429).json({
           error: 'Workspace AI analysis rate limit reached temporarily. Please wait a few minutes.',
-          aiUsage: quota.summary,
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
+        });
+      }
+
+      // Atomically reserve 1 request + estimated max cost against the daily quota before calling Gemini
+      const reservationResult = await reserveWorkspaceAiQuota(
+        ctx.workspace.workspaceId,
+        ctx.account.userId,
+        'article_analysis'
+      );
+      if (!reservationResult.allowed) {
+        return res.status(429).json({
+          error: reservationResult.reason,
+          limitType: 'daily_quota',
+          aiUsage: reservationResult.summary,
+        });
+      }
+      const { reservation } = reservationResult;
+
+      // Re-check in-flight map after awaiting async guards to prevent double reservations
+      const raceFlight = inFlightArticleAnalyses.get(lockKey);
+      if (raceFlight) {
+        await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
+          operation: 'article_analysis',
+          cancelled: true,
+        }).catch(() => {});
+        const joined = await raceFlight;
+        return res.json({
+          articleId: joined.articleId,
+          cached: true,
+          deduplicated: true,
+          aiAnalysis: joined.aiAnalysis,
+          aiUsage: joined.aiUsage || currentUsage,
         });
       }
 
       const work = (async () => {
+        let capturedUsage: Awaited<ReturnType<typeof analyzeArticleWithGemini>>['usage'] | undefined;
         try {
           const { analysis, usage } = await analyzeArticleWithGemini(article);
+          capturedUsage = usage;
           await mutateDatabase((db) => {
             const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
             const target = ws?.archive.find((a) => a.articleId === article.articleId);
@@ -1305,18 +1358,39 @@ async function startServer() {
               target.aiAnalysis = analysis;
             }
           });
-          const updatedUsage = await recordWorkspaceAiUsage(
+          const updatedUsage = await settleWorkspaceAiReservation(
             ctx.workspace.workspaceId,
+            reservation.reservationId,
             ctx.account.userId,
             usage
           );
           return { articleId: article.articleId, aiAnalysis: analysis, aiUsage: updatedUsage };
         } catch (workErr) {
-          const timedOut = workErr instanceof AiInsightError && workErr.code === 'TIMEOUT';
-          await recordWorkspaceAiFailure(
+          const isAiErr = workErr instanceof AiInsightError;
+          const timedOut = isAiErr && workErr.code === 'TIMEOUT';
+          const cancelled = isAiErr && workErr.code === 'CANCELLED';
+          const errUsage = isAiErr ? workErr.usage : undefined;
+          await releaseWorkspaceAiReservation(
             ctx.workspace.workspaceId,
-            'article_analysis',
-            timedOut
+            reservation.reservationId,
+            {
+              operation: 'article_analysis',
+              userId: ctx.account.userId,
+              timedOut,
+              cancelled,
+              errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
+              reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Article analysis failed.'),
+              inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
+              outputTokens: capturedUsage ? capturedUsage.outputTokens : errUsage?.outputTokens,
+              totalTokens: capturedUsage ? capturedUsage.totalTokens : errUsage?.totalTokens,
+              costUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.costUsd,
+              budgetCostUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.budgetCostUsd,
+              costStatus: capturedUsage
+                ? capturedUsage.costStatus ?? (capturedUsage.estimated ? 'estimated' : 'measured')
+                : errUsage?.costStatus ?? (cancelled ? 'zero' : 'unknown'),
+              estimated: capturedUsage ? capturedUsage.estimated : errUsage?.estimated,
+              durationMs: capturedUsage ? capturedUsage.durationMs : errUsage?.durationMs,
+            }
           ).catch(() => {});
           throw workErr;
         }
@@ -1329,7 +1403,7 @@ async function startServer() {
           articleId: result.articleId,
           cached: false,
           aiAnalysis: result.aiAnalysis,
-          aiUsage: result.aiUsage || currentUsage,
+          aiUsage: result.aiUsage || reservationResult.summary,
         });
       } finally {
         if (inFlightArticleAnalyses.get(lockKey) === work) {
@@ -1371,11 +1445,7 @@ async function startServer() {
         });
       }
 
-      const quota = checkWorkspaceAiQuota(ctx.workspace, ctx.account.userId);
-      if (!quota.allowed) {
-        return res.status(429).json({ error: quota.reason, aiUsage: quota.summary });
-      }
-
+      const currentUsage = getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId);
       const userAllowed = await checkRateLimit(
         `ai-weekly-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
         4,
@@ -1384,7 +1454,8 @@ async function startServer() {
       if (!userAllowed) {
         return res.status(429).json({
           error: 'Weekly briefing generation limit reached for your account. Please try again shortly.',
-          aiUsage: quota.summary,
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
         });
       }
 
@@ -1396,7 +1467,32 @@ async function startServer() {
       if (!allowed) {
         return res.status(429).json({
           error: 'Weekly briefing generation limit reached temporarily. Please try again in a few minutes.',
-          aiUsage: quota.summary,
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
+        });
+      }
+
+      const reservationResult = await reserveWorkspaceAiQuota(
+        ctx.workspace.workspaceId,
+        ctx.account.userId,
+        'weekly_briefing'
+      );
+      if (!reservationResult.allowed) {
+        return res.status(429).json({
+          error: reservationResult.reason,
+          limitType: 'daily_quota',
+          aiUsage: reservationResult.summary,
+        });
+      }
+      const { reservation } = reservationResult;
+
+      if (inFlightWeeklyBriefings.has(lockKey)) {
+        await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
+          operation: 'weekly_briefing',
+          cancelled: true,
+        }).catch(() => {});
+        return res.status(409).json({
+          error: 'A weekly briefing is already being generated for this workspace. Please wait a moment.',
         });
       }
 
@@ -1427,10 +1523,14 @@ async function startServer() {
       res.on('close', onClose);
 
       const work = (async () => {
+        let capturedUsage:
+          | Awaited<ReturnType<typeof generateWeeklyBriefingWithGemini>>['usage']
+          | undefined;
         try {
           const { briefing, usage } = await generateWeeklyBriefingWithGemini(pool, periodLabel, {
             signal: abortController.signal,
           });
+          capturedUsage = usage;
           const savedBriefings = await mutateDatabase((db) => {
             const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
             if (!ws) return [];
@@ -1439,18 +1539,39 @@ async function startServer() {
             ws.weeklyBriefings = ws.weeklyBriefings.slice(0, 10);
             return [...ws.weeklyBriefings];
           });
-          const updatedUsage = await recordWorkspaceAiUsage(
+          const updatedUsage = await settleWorkspaceAiReservation(
             ctx.workspace.workspaceId,
+            reservation.reservationId,
             ctx.account.userId,
             usage
           );
           return { briefing, briefings: savedBriefings, aiUsage: updatedUsage };
         } catch (workErr) {
-          const timedOut = workErr instanceof AiInsightError && workErr.code === 'TIMEOUT';
-          await recordWorkspaceAiFailure(
+          const isAiErr = workErr instanceof AiInsightError;
+          const timedOut = isAiErr && workErr.code === 'TIMEOUT';
+          const cancelled = isAiErr && workErr.code === 'CANCELLED';
+          const errUsage = isAiErr ? workErr.usage : undefined;
+          await releaseWorkspaceAiReservation(
             ctx.workspace.workspaceId,
-            'weekly_briefing',
-            timedOut
+            reservation.reservationId,
+            {
+              operation: 'weekly_briefing',
+              userId: ctx.account.userId,
+              timedOut,
+              cancelled,
+              errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
+              reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Weekly briefing failed.'),
+              inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
+              outputTokens: capturedUsage ? capturedUsage.outputTokens : errUsage?.outputTokens,
+              totalTokens: capturedUsage ? capturedUsage.totalTokens : errUsage?.totalTokens,
+              costUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.costUsd,
+              budgetCostUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.budgetCostUsd,
+              costStatus: capturedUsage
+                ? capturedUsage.costStatus ?? (capturedUsage.estimated ? 'estimated' : 'measured')
+                : errUsage?.costStatus ?? (cancelled ? 'zero' : 'unknown'),
+              estimated: capturedUsage ? capturedUsage.estimated : errUsage?.estimated,
+              durationMs: capturedUsage ? capturedUsage.durationMs : errUsage?.durationMs,
+            }
           ).catch(() => {});
           throw workErr;
         }
@@ -1463,7 +1584,7 @@ async function startServer() {
         return res.status(201).json({
           briefing: result.briefing,
           briefings: result.briefings,
-          aiUsage: result.aiUsage || quota.summary,
+          aiUsage: result.aiUsage || reservationResult.summary,
         });
       } finally {
         res.off('close', onClose);
@@ -1514,11 +1635,7 @@ async function startServer() {
         });
       }
 
-      const quota = checkWorkspaceAiQuota(ctx.workspace, ctx.account.userId);
-      if (!quota.allowed) {
-        return res.status(429).json({ error: quota.reason, aiUsage: quota.summary });
-      }
-
+      const currentUsage = getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId);
       const userAllowed = await checkRateLimit(
         `ai-trends-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
         6,
@@ -1527,7 +1644,8 @@ async function startServer() {
       if (!userAllowed) {
         return res.status(429).json({
           error: 'Trend detection limit reached for your account. Please try again shortly.',
-          aiUsage: quota.summary,
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
         });
       }
 
@@ -1539,7 +1657,32 @@ async function startServer() {
       if (!wsAllowed) {
         return res.status(429).json({
           error: 'Workspace trend detection limit reached temporarily. Please try again shortly.',
-          aiUsage: quota.summary,
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
+        });
+      }
+
+      const reservationResult = await reserveWorkspaceAiQuota(
+        ctx.workspace.workspaceId,
+        ctx.account.userId,
+        'trend_detection'
+      );
+      if (!reservationResult.allowed) {
+        return res.status(429).json({
+          error: reservationResult.reason,
+          limitType: 'daily_quota',
+          aiUsage: reservationResult.summary,
+        });
+      }
+      const { reservation } = reservationResult;
+
+      if (inFlightTrendReports.has(lockKey)) {
+        await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
+          operation: 'trend_detection',
+          cancelled: true,
+        }).catch(() => {});
+        return res.status(409).json({
+          error: 'Trend detection is already running for this workspace. Please wait a moment.',
         });
       }
 
@@ -1570,10 +1713,14 @@ async function startServer() {
       res.on('close', onClose);
 
       const work = (async () => {
+        let capturedUsage:
+          | Awaited<ReturnType<typeof detectTrendsWithGemini>>['usage']
+          | undefined;
         try {
           const { report, usage } = await detectTrendsWithGemini(pool, periodLabel, {
             signal: abortController.signal,
           });
+          capturedUsage = usage;
           const savedReports = await mutateDatabase((db) => {
             const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
             if (!ws) return [];
@@ -1582,18 +1729,39 @@ async function startServer() {
             ws.trendReports = ws.trendReports.slice(0, 10);
             return [...ws.trendReports];
           });
-          const updatedUsage = await recordWorkspaceAiUsage(
+          const updatedUsage = await settleWorkspaceAiReservation(
             ctx.workspace.workspaceId,
+            reservation.reservationId,
             ctx.account.userId,
             usage
           );
           return { report, reports: savedReports, aiUsage: updatedUsage };
         } catch (workErr) {
-          const timedOut = workErr instanceof AiInsightError && workErr.code === 'TIMEOUT';
-          await recordWorkspaceAiFailure(
+          const isAiErr = workErr instanceof AiInsightError;
+          const timedOut = isAiErr && workErr.code === 'TIMEOUT';
+          const cancelled = isAiErr && workErr.code === 'CANCELLED';
+          const errUsage = isAiErr ? workErr.usage : undefined;
+          await releaseWorkspaceAiReservation(
             ctx.workspace.workspaceId,
-            'trend_detection',
-            timedOut
+            reservation.reservationId,
+            {
+              operation: 'trend_detection',
+              userId: ctx.account.userId,
+              timedOut,
+              cancelled,
+              errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
+              reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Trend detection failed.'),
+              inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
+              outputTokens: capturedUsage ? capturedUsage.outputTokens : errUsage?.outputTokens,
+              totalTokens: capturedUsage ? capturedUsage.totalTokens : errUsage?.totalTokens,
+              costUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.costUsd,
+              budgetCostUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.budgetCostUsd,
+              costStatus: capturedUsage
+                ? capturedUsage.costStatus ?? (capturedUsage.estimated ? 'estimated' : 'measured')
+                : errUsage?.costStatus ?? (cancelled ? 'zero' : 'unknown'),
+              estimated: capturedUsage ? capturedUsage.estimated : errUsage?.estimated,
+              durationMs: capturedUsage ? capturedUsage.durationMs : errUsage?.durationMs,
+            }
           ).catch(() => {});
           throw workErr;
         }
@@ -1606,7 +1774,7 @@ async function startServer() {
         return res.status(201).json({
           report: result.report,
           trendReports: result.reports,
-          aiUsage: result.aiUsage || quota.summary,
+          aiUsage: result.aiUsage || reservationResult.summary,
         });
       } finally {
         res.off('close', onClose);
@@ -1621,6 +1789,188 @@ async function startServer() {
       }
       return res.status(500).json({
         error: err instanceof Error ? err.message : 'Failed to detect emerging trends.',
+      });
+    }
+  });
+
+  // List saved Executive Discussion Packs
+  app.get('/api/discussion-pack', async (req: AuthedRequest, res) => {
+    const ctx = await resolveContext(req, res);
+    if (!ctx) return;
+    return res.json({
+      discussionPacks: ctx.workspace.discussionPacks || [],
+      geminiConfigured: isGeminiConfigured(),
+      aiUsage: getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId),
+    });
+  });
+
+  // Generate a 30-minute Weekly AI & Media Intelligence discussion pack (Editor or Admin)
+  app.post('/api/discussion-pack', async (req: AuthedRequest, res) => {
+    try {
+      const ctx = await resolveContext(req, res, ['admin', 'editor']);
+      if (!ctx) return;
+
+      const lockKey = ctx.workspace.workspaceId;
+      if (inFlightDiscussionPacks.has(lockKey)) {
+        return res.status(409).json({
+          error: 'An executive discussion pack is already being generated for this workspace. Please wait a moment.',
+        });
+      }
+
+      const currentUsage = getWorkspaceAiUsageSummary(ctx.workspace, ctx.account.userId);
+      const userAllowed = await checkRateLimit(
+        `ai-pack-user:${ctx.workspace.workspaceId}:${ctx.account.userId}`,
+        4,
+        15 * 60 * 1000
+      );
+      if (!userAllowed) {
+        return res.status(429).json({
+          error: 'Discussion pack generation limit reached for your account. Please try again shortly.',
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
+        });
+      }
+
+      const wsAllowed = await checkRateLimit(
+        `ai-pack-ws:${ctx.workspace.workspaceId}`,
+        6,
+        15 * 60 * 1000
+      );
+      if (!wsAllowed) {
+        return res.status(429).json({
+          error: 'Workspace discussion pack generation limit reached temporarily. Please try again shortly.',
+          limitType: 'rate_limit',
+          aiUsage: currentUsage,
+        });
+      }
+
+      const reservationResult = await reserveWorkspaceAiQuota(
+        ctx.workspace.workspaceId,
+        ctx.account.userId,
+        'discussion_pack'
+      );
+      if (!reservationResult.allowed) {
+        return res.status(429).json({
+          error: reservationResult.reason,
+          limitType: 'daily_quota',
+          aiUsage: reservationResult.summary,
+        });
+      }
+      const { reservation } = reservationResult;
+
+      if (inFlightDiscussionPacks.has(lockKey)) {
+        await releaseWorkspaceAiReservation(ctx.workspace.workspaceId, reservation.reservationId, {
+          operation: 'discussion_pack',
+          cancelled: true,
+        }).catch(() => {});
+        return res.status(409).json({
+          error: 'An executive discussion pack is already being generated for this workspace. Please wait a moment.',
+        });
+      }
+
+      const nowMs = Date.now();
+      const sevenDaysAgoMs = nowMs - 7 * 24 * 3600 * 1000;
+      const recent = ctx.workspace.archive.filter((a) => {
+        const pub = Date.parse(a.publicationDate);
+        return Number.isFinite(pub) && pub >= sevenDaysAgoMs;
+      });
+      const pool = recent.length >= 3 ? recent : ctx.workspace.archive.slice(0, 15);
+      const startLabel = new Date(sevenDaysAgoMs).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+      });
+      const endLabel = new Date(nowMs).toLocaleDateString('en-US', {
+        month: 'short',
+        day: 'numeric',
+        year: 'numeric',
+      });
+      const periodLabel = `${startLabel} – ${endLabel}`;
+
+      const abortController = new AbortController();
+      const onClose = () => {
+        if (!res.writableEnded) {
+          abortController.abort();
+        }
+      };
+      res.on('close', onClose);
+
+      const work = (async () => {
+        let capturedUsage:
+          | Awaited<ReturnType<typeof generateDiscussionPackWithGemini>>['usage']
+          | undefined;
+        try {
+          const { pack, usage } = await generateDiscussionPackWithGemini(pool, periodLabel, {
+            signal: abortController.signal,
+          });
+          capturedUsage = usage;
+          const savedPacks = await mutateDatabase((db) => {
+            const ws = db.workspaces.find((w) => w.workspaceId === ctx.workspace.workspaceId);
+            if (!ws) return [];
+            if (!Array.isArray(ws.discussionPacks)) ws.discussionPacks = [];
+            ws.discussionPacks.unshift(pack);
+            ws.discussionPacks = ws.discussionPacks.slice(0, 10);
+            return [...ws.discussionPacks];
+          });
+          const updatedUsage = await settleWorkspaceAiReservation(
+            ctx.workspace.workspaceId,
+            reservation.reservationId,
+            ctx.account.userId,
+            usage
+          );
+          return { pack, packs: savedPacks, aiUsage: updatedUsage };
+        } catch (workErr) {
+          const isAiErr = workErr instanceof AiInsightError;
+          const timedOut = isAiErr && workErr.code === 'TIMEOUT';
+          const cancelled = isAiErr && workErr.code === 'CANCELLED';
+          const errUsage = isAiErr ? workErr.usage : undefined;
+          await releaseWorkspaceAiReservation(
+            ctx.workspace.workspaceId,
+            reservation.reservationId,
+            {
+              operation: 'discussion_pack',
+              userId: ctx.account.userId,
+              timedOut,
+              cancelled,
+              errorCode: isAiErr ? workErr.code : capturedUsage ? 'PROCESSING_ERROR' : 'INTERNAL',
+              reason: errUsage?.reason ?? (workErr instanceof Error ? workErr.message : 'Discussion pack generation failed.'),
+              inputTokens: capturedUsage ? capturedUsage.inputTokens : errUsage?.inputTokens,
+              outputTokens: capturedUsage ? capturedUsage.outputTokens : errUsage?.outputTokens,
+              totalTokens: capturedUsage ? capturedUsage.totalTokens : errUsage?.totalTokens,
+              costUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.costUsd,
+              budgetCostUsd: capturedUsage ? capturedUsage.estimatedCostUsd : errUsage?.budgetCostUsd,
+              costStatus: capturedUsage
+                ? capturedUsage.costStatus ?? (capturedUsage.estimated ? 'estimated' : 'measured')
+                : errUsage?.costStatus ?? (cancelled ? 'zero' : 'unknown'),
+              estimated: capturedUsage ? capturedUsage.estimated : errUsage?.estimated,
+              durationMs: capturedUsage ? capturedUsage.durationMs : errUsage?.durationMs,
+            }
+          ).catch(() => {});
+          throw workErr;
+        }
+      })();
+
+      inFlightDiscussionPacks.set(lockKey, work);
+      try {
+        const result = await work;
+        if (res.writableEnded) return;
+        return res.status(201).json({
+          pack: result.pack,
+          discussionPacks: result.packs,
+          aiUsage: result.aiUsage || reservationResult.summary,
+        });
+      } finally {
+        res.off('close', onClose);
+        if (inFlightDiscussionPacks.get(lockKey) === work) {
+          inFlightDiscussionPacks.delete(lockKey);
+        }
+      }
+    } catch (err) {
+      if (res.writableEnded || res.headersSent) return;
+      if (err instanceof AiInsightError) {
+        return res.status(err.statusCode).json({ error: err.message });
+      }
+      return res.status(500).json({
+        error: err instanceof Error ? err.message : 'Failed to generate discussion pack.',
       });
     }
   });

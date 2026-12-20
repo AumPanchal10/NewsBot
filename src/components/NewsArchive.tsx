@@ -1,11 +1,18 @@
 import React, { useMemo, useState } from 'react';
 import { Bookmark, Loader2, RefreshCw, Search, Sparkles, Trash2 } from 'lucide-react';
 import { api } from '../lib/api';
-import { computeIndustryRelevance } from '../shared/industryRelevance';
+import { ExecutiveDiscussionPackCard } from './ExecutiveDiscussionPackCard';
+import {
+  computeIndustryRelevance,
+  computeIntelligenceScore,
+  PARAMOUNT_DIMENSIONS,
+  PARAMOUNT_RELEVANCE_DISCLAIMER,
+} from '../shared/industryRelevance';
 import type {
   AiUsageSummary,
   ArticleAiAnalysis,
   ArticleRecord,
+  ExecutiveDiscussionPack,
   PrimaryCategory,
   PriorityLevel,
   RegionCode,
@@ -20,6 +27,7 @@ interface NewsArchiveProps {
   aiUsage?: AiUsageSummary;
   mode?: 'full' | 'archive' | 'insights';
   discussionQuestions?: string[];
+  discussionPacks?: ExecutiveDiscussionPack[];
   onRefresh: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -41,6 +49,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
   aiUsage,
   mode = 'full',
   discussionQuestions = [],
+  discussionPacks = [],
   onRefresh,
   onNotify,
 }) => {
@@ -51,6 +60,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
   const [sourceFilter, setSourceFilter] = useState('ALL');
   const [dateFilter, setDateFilter] = useState('');
   const [minMediaScore, setMinMediaScore] = useState(0);
+  const [sortOrder, setSortOrder] = useState<'intelligence' | 'newest'>('intelligence');
   const [page, setPage] = useState(1);
   const pageSize = 20;
 
@@ -66,10 +76,32 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
   const [aiLoadingId, setAiLoadingId] = useState<string | null>(null);
   const [aiErrors, setAiErrors] = useState<Record<string, string>>({});
   const [localAiUsage, setLocalAiUsage] = useState<AiUsageSummary | undefined>(undefined);
+  const [generatingPack, setGeneratingPack] = useState(false);
+  const [packError, setPackError] = useState<string | null>(null);
+  const [latestLocalPack, setLatestLocalPack] = useState<ExecutiveDiscussionPack | null>(null);
 
   const activeTab: 'archive' | 'insights' =
     mode === 'archive' ? 'archive' : mode === 'insights' ? 'insights' : tab;
   const effectiveUsage = localAiUsage || aiUsage;
+  const activePack = latestLocalPack || discussionPacks[0] || null;
+
+  const handleGeneratePack = async () => {
+    setGeneratingPack(true);
+    setPackError(null);
+    try {
+      const res = await api.generateDiscussionPack();
+      setLatestLocalPack(res.pack);
+      if (res.aiUsage) setLocalAiUsage(res.aiUsage);
+      await onRefresh();
+      onNotify('Weekly AI & Media Intelligence discussion pack generated.', 'success');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Unable to generate discussion pack.';
+      setPackError(message);
+      onNotify(message, 'error');
+    } finally {
+      setGeneratingPack(false);
+    }
+  };
 
   const uniquePublishers = useMemo(() => {
     return [...new Set(archive.map((a) => a.publisher))].sort();
@@ -77,7 +109,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
 
   const filtered = useMemo(() => {
     const q = keywords.trim().toLowerCase();
-    return archive.filter((a) => {
+    const matches = archive.filter((a) => {
       if (categoryFilter !== 'ALL' && a.primaryCategory !== categoryFilter) return false;
       if (priorityFilter !== 'ALL' && a.priority !== priorityFilter) return false;
       if (regionFilter !== 'ALL' && a.region !== regionFilter) return false;
@@ -92,6 +124,14 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
         a.secondaryTags.some((t) => t.toLowerCase().includes(q))
       );
     });
+    if (sortOrder === 'intelligence') {
+      return [...matches].sort(
+        (a, b) => computeIntelligenceScore(b).total - computeIntelligenceScore(a).total
+      );
+    }
+    return [...matches].sort(
+      (a, b) => (Date.parse(b.publicationDate) || 0) - (Date.parse(a.publicationDate) || 0)
+    );
   }, [
     archive,
     keywords,
@@ -101,6 +141,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
     sourceFilter,
     dateFilter,
     minMediaScore,
+    sortOrder,
   ]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / pageSize));
@@ -221,10 +262,16 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
           {mode !== 'insights' && effectiveUsage && (
             <p className="mt-1 text-[11px] font-mono-tabular text-[#64748B]">
               AI usage today: {effectiveUsage.requestsToday}/{effectiveUsage.maxDailyRequests} workspace runs
+              {(effectiveUsage.failedRequests || 0) > 0
+                ? ` (${effectiveUsage.failedRequests} failed)`
+                : ''}
               {' · '}
               Your quota: {effectiveUsage.userRequestsToday}/{effectiveUsage.maxDailyUserRequests}
               {' · '}
               Est. ${effectiveUsage.estimatedCostUsd.toFixed(4)} / ${effectiveUsage.dailyBudgetUsd.toFixed(2)}
+              {(effectiveUsage.unknownCostRequests || 0) > 0
+                ? ` (${effectiveUsage.unknownCostRequests} cost unknown)`
+                : ''}
             </p>
           )}
         </div>
@@ -359,6 +406,18 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                 <option value={40}>Media Relevance: Moderate (40+)</option>
                 <option value={70}>Media Relevance: High (70+)</option>
               </select>
+              <select
+                value={sortOrder}
+                onChange={(e) => {
+                  setSortOrder(e.target.value as 'intelligence' | 'newest');
+                  setPage(1);
+                }}
+                aria-label="Sort articles"
+                className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] px-2.5 py-2 text-xs text-[#182235]"
+              >
+                <option value="intelligence">Sort: Intelligence Score</option>
+                <option value="newest">Sort: Newest First</option>
+              </select>
             </div>
           </div>
 
@@ -372,6 +431,8 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
               {pagedArticles.map((article) => {
                 const isSaved = bookmarkedIds.has(article.articleId);
                 const relevance = computeIndustryRelevance(article);
+                const intel = computeIntelligenceScore(article);
+                const intelTooltip = `M&E Intelligence Score: ${intel.total}/100 · Relevance ${intel.breakdown.businessRelevance} · Impact ${intel.breakdown.industryImpact} · Credibility ${intel.breakdown.sourceCredibility} · Recency ${intel.breakdown.recency} · Opportunity ${intel.breakdown.strategicOpportunity} (${intel.weightsNote})`;
                 const analysis = aiCache[article.articleId] || article.aiAnalysis;
                 const isAiOpen = expandedAiId === article.articleId;
                 const isAiLoading = aiLoadingId === article.articleId;
@@ -391,6 +452,19 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                         </a>
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-[#64748B]">
                           <span className="font-medium text-[#334155]">{article.publisher}</span>
+                          <span aria-hidden="true">·</span>
+                          <span
+                            title={intelTooltip}
+                            className={`font-mono-tabular font-semibold ${
+                              intel.tier === 'High'
+                                ? 'text-[#6558F5]'
+                                : intel.tier === 'Medium'
+                                  ? 'text-[#334155]'
+                                  : 'text-[#64748B]'
+                            }`}
+                          >
+                            Intel {intel.total}/100
+                          </span>
                           <span aria-hidden="true">·</span>
                           <span>{article.primaryCategory}</span>
                           <span aria-hidden="true">·</span>
@@ -670,8 +744,13 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                                   {analysis.relevanceAssessment.explanation}
                                 </p>
                                 <div className="text-[11px] text-[#64748B]">
-                                  <span className="font-semibold text-[#334155]">Evidence: </span>
-                                  “{analysis.relevanceAssessment.evidenceQuote}” —{' '}
+                                  <span className="font-semibold text-[#334155]">
+                                    AI-generated evidence summary:{' '}
+                                  </span>
+                                  {analysis.relevanceAssessment.supportingEvidence ||
+                                    analysis.relevanceAssessment.evidenceQuote ||
+                                    'See linked source report.'}{' '}
+                                  —{' '}
                                   {analysis.relevanceAssessment.sourceUrl ? (
                                     <a
                                       href={analysis.relevanceAssessment.sourceUrl}
@@ -724,6 +803,33 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
                                       <th className="px-3 py-2 font-medium text-[#334155]">Time horizon</th>
                                       <td className="px-3 py-2 font-semibold text-[#182235]">{analysis.opportunityRiskAssessment.timeHorizon}</td>
                                     </tr>
+                                  </tbody>
+                                </table>
+                              </div>
+                            )}
+
+                            {analysis.paramountRelevance && (
+                              <div className="rounded-md border border-[#E5EAF2] bg-white overflow-hidden">
+                                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5EAF2] bg-[#F5F4FF] px-3 py-2">
+                                  <span className="font-semibold text-[#182235]">
+                                    Paramount Relevance Layer
+                                  </span>
+                                  <span className="text-[11px] font-medium text-[#475569]">
+                                    {analysis.paramountRelevance.disclaimer || PARAMOUNT_RELEVANCE_DISCLAIMER}
+                                  </span>
+                                </div>
+                                <table className="w-full text-left text-xs">
+                                  <tbody className="divide-y divide-[#F1F5F9]">
+                                    {PARAMOUNT_DIMENSIONS.map((dim) => (
+                                      <tr key={dim.key}>
+                                        <th className="w-40 px-3 py-2 font-medium text-[#334155]" title={dim.question}>
+                                          {dim.label}
+                                        </th>
+                                        <td className="px-3 py-2 text-[#475569]">
+                                          {analysis.paramountRelevance?.[dim.key]}
+                                        </td>
+                                      </tr>
+                                    ))}
                                   </tbody>
                                 </table>
                               </div>
@@ -857,7 +963,23 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
         </>
       ) : (
         <div className="space-y-6">
+          <ExecutiveDiscussionPackCard
+            pack={activePack}
+            canGenerate={canRunAi}
+            hasEnoughArticles={archive.length >= 3}
+            isGenerating={generatingPack}
+            error={packError}
+            aiUsage={effectiveUsage}
+            onGenerate={handleGeneratePack}
+            compact={false}
+          />
+
           <div className="rounded-xl border border-[#E5EAF2] bg-white">
+            <div className="border-b border-[#E5EAF2] px-5 py-3.5">
+              <h2 className="font-display text-sm font-semibold text-[#182235]">
+                Saved Articles ({weeklyInsights.length})
+              </h2>
+            </div>
             {weeklyInsights.length === 0 ? (
               <div className="p-10 text-center text-sm text-[#64748B]">
                 No saved articles or weekly insights yet. Click <strong>Save Insight</strong> on any article in <strong>Explore</strong>.
@@ -899,7 +1021,7 @@ export const NewsArchive: React.FC<NewsArchiveProps> = ({
             )}
           </div>
 
-          {discussionQuestions.length > 0 && (
+          {!activePack && discussionQuestions.length > 0 && (
             <div className="rounded-xl border border-[#E5EAF2] bg-white p-5">
               <h2 className="font-display text-base font-semibold text-[#182235]">
                 Discussion Topics from Latest Briefing
