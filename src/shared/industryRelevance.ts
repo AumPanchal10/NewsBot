@@ -777,12 +777,37 @@ export function computeWeeklyTrendMovement(
       return def.keywords.some((kw) => text.includes(kw));
     };
 
-    const prevSummary = summarizeWindowForTheme(dedupPrevPool.filter(matchFn));
-    const currSummary = summarizeWindowForTheme(dedupCurrentPool.filter(matchFn));
+    const prevMatches = dedupPrevPool.filter(matchFn);
+    const currMatches = dedupCurrentPool.filter(matchFn);
+    const prevSummary = summarizeWindowForTheme(prevMatches);
+    const currSummary = summarizeWindowForTheme(currMatches);
 
     if (prevSummary.count === 0 && currSummary.count === 0) continue;
 
+    // Build real 7-bucket daily series over the current window (ending at nowMs)
+    const bucketCount = Math.min(7, windowDays);
+    const bucketMs = windowMs / bucketCount;
+    const weekdayFmt = new Intl.DateTimeFormat('en-US', { weekday: 'short', timeZone: 'UTC' });
+    const dailySeries = Array.from({ length: bucketCount }, (_, i) => {
+      const start = currentStartMs + i * bucketMs;
+      const end = i === bucketCount - 1 ? nowMs + 1 : currentStartMs + (i + 1) * bucketMs;
+      const d = new Date(start + bucketMs / 2);
+      const count = currMatches.filter((a) => {
+        const pubMs = Date.parse(a.publicationDate);
+        return Number.isFinite(pubMs) && pubMs >= start && pubMs < end;
+      }).length;
+      return {
+        date: d.toISOString().slice(0, 10),
+        label: weekdayFmt.format(d),
+        count,
+      };
+    });
+
     const delta = currSummary.count - prevSummary.count;
+    const percentChange =
+      prevSummary.count > 0
+        ? Math.round(((currSummary.count - prevSummary.count) / prevSummary.count) * 100)
+        : null;
     let movement: TrendMovementStatus;
     let diversityNote: string;
 
@@ -825,6 +850,8 @@ export function computeWeeklyTrendMovement(
       previousPublishers: prevSummary.publishers,
       currentPublishers: currSummary.publishers,
       delta,
+      percentChange,
+      dailySeries,
       movement,
       diversityNote,
     });

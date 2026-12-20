@@ -1,0 +1,177 @@
+/* Shared design tokens for AI Intelligence Daily */
+:root {
+  /* Typography families */
+  --font-display: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-sans: 'Public Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Typography scale */
+  --text-page-title: clamp(1.75rem, 2.2vw, 2rem); /* 28px–32px */
+  --text-section-title: 1.1875rem; /* 19px (18–20px) */
+  --text-article-title: 1.0625rem; /* 17px (16–19px) */
+  --text-body: 0.90625rem; /* 14.5px (14–15px) */
+  --text-meta: 0.78125rem; /* 12.5px (12–13px) */
+
+  /* Surfaces — soft neutral canvas with softer card elevation */
+  --bg-canvas: #F7F8FA;
+  --bg-surface: #FFFFFF;
+  --bg-surface-subtle: #F2F4F8;
+  --bg-surface-accent: #F4F2FF;
+  --bg-sidebar: #111827;
+  --bg-sidebar-deep: #0B1220;
+
+  /* Signature accent (violet) */
+  --accent-primary: #6558F5;
+  --accent-primary-hover: #5346E3;
+  --accent-primary-soft: rgba(101, 88, 245, 0.12);
+  --accent-primary-ring: rgba(101, 88, 245, 0.24);
+  --accent-cyan: #21B8D5;
+
+  /* Semantic status */
+  --status-success: #1F9D73;
+  --status-success-soft: #ECFDF5;
+  --status-warning: #C97A16;
+  --status-warning-soft: #FFFBEB;
+  --status-danger: #D14343;
+  --status-danger-soft: #FEF2F2;
+  --status-info: #1D8FA8;
+  --status-info-soft: #ECFEFF;
+
+  /* Text */
+  --text-primary: #172033;
+  --text-secondary: #526074;
+  --text-muted: #708096;
+
+  /* Borders & softer shadows */
+  --border-hairline: rgba(15, 23, 42, 0.08);
+  --border-subtle: rgba(15, 23, 42, 0.055);
+  --border-strong: rgba(15, 23, 42, 0.14);
+
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.04), 0 4px 16px -4px rgba(15, 23, 42, 0.05);
+  --shadow-card-hover: 0 2px 6px rgba(15, 23, 42, 0.06), 0 10px 24px -6px rgba(15, 23, 42, 0.08);
+  --shadow-overlay: 0 16px 48px -12px rgba(11, 18, 32, 0.24);
+
+  /* Radii */
+  --radius-sm: 0.5rem;
+  --radius-md: 0.75rem;
+  --radius-lg: 0.875rem;
+  --radius-xl: 1rem;
+
+  /* Purposeful motion */
+  --ease-out-smooth: cubic-bezier(0.16, 1, 0.3, 1);
+  --duration-fast: 140ms;
+  --duration-base: 220ms;
+}
+
+/* Standardized typography utility classes */
+.ds-page-title {
+  font-family: var(--font-display);
+  font-size: var(--text-page-title);
+  line-height: 1.2;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-primary);
+}
+
+.ds-section-title {
+  font-family: var(--font-display);
+  font-size: var(--text-section-title);
+  line-height: 1.3;
+  font-weight: 600;
+  letter-spacing: -0.015em;
+  color: var(--text-primary);
+}
+
+.ds-article-title {
+  font-family: var(--font-display);
+  font-size: var(--text-article-title);
+  line-height: 1.35;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-primary);
+}
+
+.ds-body {
+  font-size: var(--text-body);
+  line-height: 1.6;
+  color: var(--text-secondary);
+}
+
+.ds-meta {
+  font-size: var(--text-meta);
+  line-height: 1.45;
+  color: var(--text-muted);
+}
+
+/* Soft surface utilities */
+.ds-surface {
+  background-color: var(--bg-surface);
+  box-shadow: var(--shadow-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.ds-surface-interactive {
+  transition: box-shadow var(--duration-base) var(--ease-out-smooth),
+    border-color var(--duration-fast) var(--ease-out-smooth),
+    transform var(--duration-fast) var(--ease-out-smooth);
+}
+
+.ds-surface-interactive:hover {
+  box-shadow: var(--shadow-card-hover);
+  border-color: var(--border-hairline);
+}
+
+/* Subtle purposeful animations */
+@keyframes ds-fade-in {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes ds-slide-in-right {
+  from {
+    opacity: 0.7;
+    transform: translateX(24px);
+  }
+  to {
+    opacity: 1;
+    transform: translateX(0);
+  }
+}
+
+@keyframes ds-dialog-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.985);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes ds-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.ds-animate-fade-in {
+  animation: ds-fade-in var(--duration-base) var(--ease-out-smooth) both;
+}
+
+.ds-animate-slide-in-right {
+  animation: ds-slide-in-right var(--duration-base) var(--ease-out-smooth) both;
+}
+
+.ds-animate-dialog-in {
+  animation: ds-dialog-in var(--duration-base) var(--ease-out-smooth) both;
+}
+
+.ds-animate-toast-in {
+  animation: ds-toast-in var(--duration-base) var(--ease-out-smooth) both;
+}

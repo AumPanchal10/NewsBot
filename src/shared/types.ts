@@ -63,6 +63,8 @@ export interface ArticleRecord {
   region: RegionCode;
   description: string;
   articleUrl: string;
+  /** Optional publisher/article thumbnail URL (only rendered when valid https://). */
+  imageUrl?: string;
   priority: PriorityLevel;
   priorityScore: number;
   scoreReasons: string[];
@@ -262,6 +264,8 @@ export interface WeeklyTrendMovementRow {
   previousPublishers: string[];
   currentPublishers: string[];
   delta: number;
+  percentChange?: number | null;
+  dailySeries?: Array<{ date: string; label: string; count: number }>;
   movement: TrendMovementStatus;
   diversityNote: string;
 }

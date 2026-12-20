@@ -1,6 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Check,
+  ChevronDown,
+  ChevronUp,
   Compass,
   Copy,
   ExternalLink,
@@ -9,6 +11,7 @@ import {
   PauseCircle,
   PlayCircle,
   RefreshCw,
+  RotateCcw,
   Save,
   Trash2,
   UserPlus,
@@ -80,14 +83,51 @@ const TIMEZONES = [
   'UTC',
 ];
 
-const BRIEFING_TOPICS: Array<{ id: string; label: string; category: PrimaryCategory }> = [
-  { id: 'labs', label: 'AI Companies & Labs', category: 'AI Companies & Labs' },
-  { id: 'research', label: 'AI Research & Academia', category: 'AI Research & Academia' },
-  { id: 'global', label: 'Business & Technology News', category: 'Global AI & Technology News' },
-  { id: 'media', label: 'Media & Entertainment AI', category: 'Media & Entertainment AI' },
-  { id: 'studios', label: 'Streaming, OTT & Major Studios', category: 'Major Studios & Entertainment Giants' },
-  { id: 'tools', label: 'AI Products & Developer Tools', category: 'AI Products & Developer Tools' },
+const BRIEFING_TOPICS: Array<{ id: string; label: string; description: string; category: PrimaryCategory }> = [
+  {
+    id: 'labs',
+    label: 'AI Companies & Labs',
+    description: 'Model launches, funding, and strategy shifts',
+    category: 'AI Companies & Labs',
+  },
+  {
+    id: 'research',
+    label: 'AI Research & Academia',
+    description: 'Notable papers and benchmark advances',
+    category: 'AI Research & Academia',
+  },
+  {
+    id: 'global',
+    label: 'Business & Technology News',
+    description: 'Regulation, chips, and enterprise adoption',
+    category: 'Global AI & Technology News',
+  },
+  {
+    id: 'media',
+    label: 'Media & Entertainment AI',
+    description: 'Production, dubbing, VFX, and CTV ad tech',
+    category: 'Media & Entertainment AI',
+  },
+  {
+    id: 'studios',
+    label: 'Streaming, OTT & Major Studios',
+    description: 'Studio deals, licensing, and platform moves',
+    category: 'Major Studios & Entertainment Giants',
+  },
+  {
+    id: 'tools',
+    label: 'AI Products & Developer Tools',
+    description: 'Practical tools, APIs, and workflow releases',
+    category: 'AI Products & Developer Tools',
+  },
 ];
+
+function sortedKey(items: string[]): string {
+  return [...items].sort().join('|');
+}
+
+const INPUT_CLASS =
+  'h-10 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 text-sm text-[#182235] transition-colors focus:border-[#6558F5] focus:outline-none focus:ring-2 focus:ring-[#6558F5]/15 disabled:bg-slate-50 disabled:text-[#64748B]';
 
 export const SettingsPage: React.FC<SettingsPageProps> = ({
   user,
@@ -108,11 +148,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   onNotify,
 }) => {
   const [activeTab, setActiveTab] = useState<'briefing' | 'integrations' | 'advanced'>('briefing');
+  const [showTechControls, setShowTechControls] = useState(false);
+  const [showLogs, setShowLogs] = useState(false);
   const isAdmin = (user.role || 'admin') === 'admin';
 
-  const [workspaceName, setWorkspaceName] = useState(
-    settings.workspaceName || user.activeWorkspaceName || 'Primary Intelligence Workspace'
-  );
+  const initialWorkspaceName =
+    settings.workspaceName || user.activeWorkspaceName || 'Primary Intelligence Workspace';
+
+  const [workspaceName, setWorkspaceName] = useState(initialWorkspaceName);
   const [recipientEmail, setRecipientEmail] = useState(settings.recipientEmail);
   const [enabledCategories, setEnabledCategories] = useState<PrimaryCategory[]>(
     settings.enabledCategories || []
@@ -128,6 +171,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
   const [noNewsBehavior, setNoNewsBehavior] = useState<NoNewsBehavior>(settings.noNewsBehavior);
   const [retentionDays, setRetentionDays] = useState(settings.archiveRetentionDays);
   const [saving, setSaving] = useState(false);
+  const [savedNotice, setSavedNotice] = useState(false);
 
   // Account & Password management
   const [currentPassword, setCurrentPassword] = useState('');
@@ -155,7 +199,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     onConfirm: () => Promise<void>;
   } | null>(null);
 
-  useEffect(() => {
+  const resetFormFromSettings = () => {
     setWorkspaceName(settings.workspaceName || user.activeWorkspaceName || 'Primary Intelligence Workspace');
     setRecipientEmail(settings.recipientEmail);
     setEnabledCategories(settings.enabledCategories || []);
@@ -167,7 +211,41 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     setRegions(settings.regions);
     setNoNewsBehavior(settings.noNewsBehavior);
     setRetentionDays(settings.archiveRetentionDays);
+  };
+
+  useEffect(() => {
+    resetFormFromSettings();
   }, [settings, user.activeWorkspaceName]);
+
+  const isDirty = useMemo(() => {
+    return (
+      workspaceName.trim() !== initialWorkspaceName.trim() ||
+      recipientEmail.trim() !== settings.recipientEmail.trim() ||
+      sortedKey(enabledCategories) !== sortedKey(settings.enabledCategories || []) ||
+      deliveryProvider !== (settings.emailDeliveryProvider || 'auto') ||
+      timezone !== settings.timezone ||
+      deliveryHour !== settings.deliveryHour ||
+      lookbackHours !== settings.lookbackHours ||
+      maxArticles !== settings.maxArticlesInDigest ||
+      sortedKey(regions) !== sortedKey(settings.regions) ||
+      noNewsBehavior !== settings.noNewsBehavior ||
+      retentionDays !== settings.archiveRetentionDays
+    );
+  }, [
+    workspaceName,
+    initialWorkspaceName,
+    recipientEmail,
+    enabledCategories,
+    deliveryProvider,
+    timezone,
+    deliveryHour,
+    lookbackHours,
+    maxArticles,
+    regions,
+    noNewsBehavior,
+    retentionDays,
+    settings,
+  ]);
 
   const loadMembers = async () => {
     setLoadingMembers(true);
@@ -205,8 +283,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     );
   };
 
-  const handleSave = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const persistSettings = async () => {
     if (!isAdmin) {
       onNotify('Only workspace Admins can save workspace settings.', 'error');
       return;
@@ -231,12 +308,24 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
         archiveRetentionDays: retentionDays,
       });
       await onRefresh();
+      setSavedNotice(true);
+      setTimeout(() => setSavedNotice(false), 3000);
       onNotify('Settings saved successfully.', 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Failed to save settings.', 'error');
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await persistSettings();
+  };
+
+  const handleDiscard = () => {
+    resetFormFromSettings();
+    onNotify('Unsaved changes discarded.', 'info');
   };
 
   const handleToggleAutomation = async () => {
@@ -436,35 +525,65 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
     onNotify('Reset code copied to clipboard.', 'info');
   };
 
+  const configuredProviderCount = [
+    emailCapabilities.resendConfigured,
+    emailCapabilities.sendgridConfigured,
+    emailCapabilities.postmarkConfigured,
+  ].filter(Boolean).length;
+
   return (
-    <div className="space-y-6">
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="space-y-6 pb-8">
+      <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-[#182235]">Settings</h1>
           <p className="mt-1 text-sm text-[#64748B]">
-            Manage your daily briefing, optional integrations, and advanced workspace controls.
+            Configure your briefing schedule, connected services, and workspace administration.
           </p>
         </div>
 
-        <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
-          {[
-            { id: 'briefing' as const, label: 'My Briefing' },
-            { id: 'integrations' as const, label: 'Integrations' },
-            { id: 'advanced' as const, label: 'Advanced' },
-          ].map((tab) => (
-            <button
-              key={tab.id}
-              type="button"
-              onClick={() => setActiveTab(tab.id)}
-              className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors ${
-                activeTab === tab.id
-                  ? 'bg-white text-[#182235] shadow-sm'
-                  : 'text-[#64748B] hover:text-[#182235]'
+        <div className="flex flex-wrap items-center gap-3">
+          {isAdmin && (
+            <span
+              className={`text-xs font-medium ${
+                saving
+                  ? 'text-[#64748B]'
+                  : isDirty
+                    ? 'text-[#B45309]'
+                    : savedNotice
+                      ? 'text-[#21A67A]'
+                      : 'text-[#64748B]'
               }`}
             >
-              {tab.label}
-            </button>
-          ))}
+              {saving
+                ? 'Saving changes…'
+                : isDirty
+                  ? 'Unsaved changes'
+                  : savedNotice
+                    ? 'Saved just now'
+                    : 'All changes saved'}
+            </span>
+          )}
+
+          <div className="flex items-center gap-1 rounded-lg bg-slate-100 p-1">
+            {[
+              { id: 'briefing' as const, label: 'My Briefing' },
+              { id: 'integrations' as const, label: 'Integrations' },
+              { id: 'advanced' as const, label: 'Advanced' },
+            ].map((tab) => (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setActiveTab(tab.id)}
+                className={`rounded-md px-3.5 py-1.5 text-xs font-semibold transition-colors ${
+                  activeTab === tab.id
+                    ? 'bg-white text-[#182235] shadow-sm'
+                    : 'text-[#64748B] hover:text-[#182235]'
+                }`}
+              >
+                {tab.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -481,7 +600,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   Daily Briefing Preferences
                 </h2>
                 <p className="mt-0.5 text-xs text-[#64748B]">
-                  Choose what topics appear, where the digest goes, and when it arrives.
+                  Choose what topics appear, where the digest is delivered, and when it arrives.
                 </p>
               </div>
               {isAdmin && (
@@ -489,7 +608,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   type="button"
                   onClick={handleToggleAutomation}
                   disabled={saving}
-                  className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold ${
+                  className={`inline-flex h-9 items-center gap-1.5 rounded-lg border px-3 text-xs font-semibold ${
                     settings.automationActive
                       ? 'border-[#E5EAF2] text-[#334155] hover:bg-slate-50'
                       : 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
@@ -510,37 +629,46 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               )}
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
+            <div className="grid gap-5 sm:grid-cols-2">
+              <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#182235]">Workspace Name</label>
+                <p className="text-[11px] text-[#64748B]">
+                  Shown in the briefing header and digest email subject.
+                </p>
                 <input
                   type="text"
                   value={workspaceName}
                   onChange={(e) => setWorkspaceName(e.target.value)}
                   disabled={!isAdmin}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm text-[#182235] focus:border-[#6558F5] focus:outline-none disabled:bg-slate-50"
+                  className={INPUT_CLASS}
                 />
               </div>
 
-              <div>
+              <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#182235]">Recipient Email</label>
+                <p className="text-[11px] text-[#64748B]">
+                  Inbox where scheduled and test briefings are sent.
+                </p>
                 <input
                   type="email"
                   value={recipientEmail}
                   onChange={(e) => setRecipientEmail(e.target.value)}
                   disabled={!isAdmin}
                   placeholder="you@company.com"
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm text-[#182235] focus:border-[#6558F5] focus:outline-none disabled:bg-slate-50"
+                  className={INPUT_CLASS}
                 />
               </div>
 
-              <div>
+              <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#182235]">Daily Delivery Time</label>
+                <p className="text-[11px] text-[#64748B]">
+                  Local hour when your automated briefing runs each day.
+                </p>
                 <select
                   value={deliveryHour}
                   onChange={(e) => setDeliveryHour(Number(e.target.value))}
                   disabled={!isAdmin}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm text-[#182235] disabled:bg-slate-50"
+                  className={`${INPUT_CLASS} font-mono-tabular`}
                 >
                   {Array.from({ length: 24 }, (_, h) => (
                     <option key={h} value={h}>
@@ -550,13 +678,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 </select>
               </div>
 
-              <div>
+              <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#182235]">Timezone</label>
+                <p className="text-[11px] text-[#64748B]">
+                  Reference timezone for delivery times and reporting dates.
+                </p>
                 <select
                   value={timezone}
                   onChange={(e) => setTimezone(e.target.value)}
                   disabled={!isAdmin}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm text-[#182235] disabled:bg-slate-50"
+                  className={INPUT_CLASS}
                 >
                   {timezoneList.map((tz) => (
                     <option key={tz} value={tz}>
@@ -567,9 +698,16 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
               </div>
             </div>
 
-            <div>
-              <div className="text-xs font-semibold text-[#182235]">Interests &amp; Briefing Topics</div>
-              <div className="mt-2.5 grid gap-2 sm:grid-cols-2">
+            <div className="space-y-2.5 border-t border-[#E5EAF2] pt-5">
+              <div>
+                <div className="text-xs font-semibold text-[#182235]">
+                  Interests &amp; Briefing Topics
+                </div>
+                <p className="mt-0.5 text-[11px] text-[#64748B]">
+                  Enable at least one category to include in your daily intelligence digest.
+                </p>
+              </div>
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 {BRIEFING_TOPICS.map((topic) => {
                   const active = enabledCategories.includes(topic.category);
                   return (
@@ -578,14 +716,14 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       type="button"
                       disabled={!isAdmin}
                       onClick={() => toggleCategory(topic.category)}
-                      className={`flex items-center gap-2.5 rounded-lg border px-3 py-2.5 text-left text-xs font-medium transition-colors disabled:opacity-60 ${
+                      className={`flex items-start gap-2.5 rounded-lg border px-3.5 py-3 text-left transition-colors disabled:opacity-60 ${
                         active
-                          ? 'border-[#6558F5] bg-[#F5F4FF] text-[#182235]'
+                          ? 'border-[#6558F5]/60 bg-[#F5F4FF] text-[#182235]'
                           : 'border-[#E5EAF2] bg-white text-[#64748B] hover:bg-slate-50'
                       }`}
                     >
                       <span
-                        className={`flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
+                        className={`mt-0.5 flex h-4 w-4 shrink-0 items-center justify-center rounded border ${
                           active
                             ? 'border-[#6558F5] bg-[#6558F5] text-white'
                             : 'border-[#CBD5E1] bg-white'
@@ -593,25 +731,19 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                       >
                         {active && <Check className="h-3 w-3" />}
                       </span>
-                      <span>{topic.label}</span>
+                      <span className="min-w-0">
+                        <span className="block text-xs font-semibold text-[#182235]">
+                          {topic.label}
+                        </span>
+                        <span className="block text-[11px] text-[#64748B]">
+                          {topic.description}
+                        </span>
+                      </span>
                     </button>
                   );
                 })}
               </div>
             </div>
-
-            {isAdmin && (
-              <div className="flex items-center justify-end border-t border-[#E5EAF2] pt-4">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  {saving ? 'Saving…' : 'Save Briefing Preferences'}
-                </button>
-              </div>
-            )}
           </form>
 
           {/* Account Password */}
@@ -631,7 +763,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
             <div className="grid gap-4 sm:grid-cols-3">
               {user.hasPassword && (
-                <div>
+                <div className="space-y-1.5">
                   <label className="block text-xs font-semibold text-[#182235]">
                     Current Password
                   </label>
@@ -639,21 +771,21 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                     type="password"
                     value={currentPassword}
                     onChange={(e) => setCurrentPassword(e.target.value)}
-                    className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
+                    className={INPUT_CLASS}
                   />
                 </div>
               )}
-              <div>
+              <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#182235]">New Password</label>
                 <input
                   type="password"
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
                   placeholder="Min. 8 characters"
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
+                  className={INPUT_CLASS}
                 />
               </div>
-              <div>
+              <div className="space-y-1.5">
                 <label className="block text-xs font-semibold text-[#182235]">
                   Confirm New Password
                 </label>
@@ -661,15 +793,15 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   type="password"
                   value={confirmNewPassword}
                   onChange={(e) => setConfirmNewPassword(e.target.value)}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm focus:border-[#6558F5] focus:outline-none"
+                  className={INPUT_CLASS}
                 />
               </div>
             </div>
-            <div className="flex justify-end">
+            <div className="flex justify-end pt-1">
               <button
                 type="submit"
                 disabled={savingPassword}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] bg-white px-4 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#E5EAF2] bg-white px-4 text-xs font-semibold text-[#182235] hover:bg-slate-50 disabled:opacity-50"
               >
                 <KeyRound className="h-3.5 w-3.5" />
                 {savingPassword
@@ -690,17 +822,17 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             <div className="flex flex-wrap items-start justify-between gap-4">
               <div>
                 <h2 className="font-display text-base font-semibold text-[#182235]">
-                  Google Workspace &amp; Spreadsheet Sync (Optional)
+                  Google Workspace
                 </h2>
                 <p className="mt-0.5 text-xs text-[#64748B]">
-                  Connect Google only if you want to sync archived articles into Google Sheets or send briefings via Gmail.
+                  Optionally sync archived stories into Google Sheets or send briefings through your Gmail account.
                 </p>
               </div>
               {googleUser && (
                 <button
                   type="button"
                   onClick={onGoogleSignOut}
-                  className="rounded-lg border border-[#E5EAF2] px-3 py-1.5 text-xs font-medium text-[#334155] hover:bg-slate-50"
+                  className="h-9 rounded-lg border border-[#E5EAF2] px-3 text-xs font-medium text-[#334155] hover:bg-slate-50"
                 >
                   Disconnect ({googleUser.email})
                 </button>
@@ -708,7 +840,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             </div>
 
             {!googleUser ? (
-              <div className="max-w-xs">
+              <div className="max-w-xs pt-1">
                 <GoogleSignInButton onClick={onGoogleSignIn} label="Connect Google Workspace" />
               </div>
             ) : (
@@ -717,7 +849,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   type="button"
                   onClick={handleSyncSheet}
                   disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#6558F5] px-3.5 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
                 >
                   <RefreshCw className="h-3.5 w-3.5" />
                   {settings.spreadsheetId ? 'Sync Google Sheet' : 'Create Google Sheet'}
@@ -739,25 +871,30 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
 
           <form
             onSubmit={handleSave}
-            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-4"
+            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5"
           >
             <div>
               <h2 className="font-display text-base font-semibold text-[#182235]">
-                Email Delivery Provider (Optional)
+                Email Delivery Provider
               </h2>
               <p className="mt-0.5 text-xs text-[#64748B]">
-                Choose how scheduled daily emails are dispatched. Server providers send unattended even when your browser is closed.
+                Choose how daily briefing emails are dispatched. Server providers send automatically even when your browser is closed.
               </p>
             </div>
 
-            <div className="grid gap-4 sm:grid-cols-2">
-              <div>
-                <label className="block text-xs font-semibold text-[#182235]">Preferred Provider</label>
+            <div className="grid gap-5 sm:grid-cols-2">
+              <div className="space-y-1.5">
+                <label className="block text-xs font-semibold text-[#182235]">
+                  Preferred Provider
+                </label>
+                <p className="text-[11px] text-[#64748B]">
+                  Falls back to Gmail only when explicitly selected or connected.
+                </p>
                 <select
                   value={deliveryProvider}
                   onChange={(e) => setDeliveryProvider(e.target.value as EmailDeliveryProvider)}
                   disabled={!isAdmin}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm text-[#182235] disabled:bg-slate-50"
+                  className={INPUT_CLASS}
                 >
                   <option value="auto">Automatic (Resend / SendGrid / Postmark)</option>
                   <option value="resend">Resend</option>
@@ -766,12 +903,20 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   <option value="gmail">Gmail (Browser OAuth)</option>
                 </select>
               </div>
-              <div className="rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3 text-xs text-[#475569]">
-                <div className="font-semibold text-[#182235]">Provider Availability</div>
-                <div className="mt-1 space-y-0.5">
-                  <div>Resend: {emailCapabilities.resendConfigured ? 'Configured' : 'Not set'}</div>
-                  <div>SendGrid: {emailCapabilities.sendgridConfigured ? 'Configured' : 'Not set'}</div>
-                  <div>Postmark: {emailCapabilities.postmarkConfigured ? 'Configured' : 'Not set'}</div>
+
+              <div className="space-y-1.5">
+                <div className="text-xs font-semibold text-[#182235]">Server Availability</div>
+                <p className="text-[11px] text-[#64748B]">
+                  {configuredProviderCount > 0
+                    ? `${configuredProviderCount} server email ${configuredProviderCount === 1 ? 'provider' : 'providers'} ready.`
+                    : 'No server email provider configured yet. Connect Google Workspace to send via Gmail.'}
+                </p>
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-1.5 text-xs text-[#475569]">
+                  <span>Resend: {emailCapabilities.resendConfigured ? 'Ready' : 'Not set'}</span>
+                  <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                  <span>SendGrid: {emailCapabilities.sendgridConfigured ? 'Ready' : 'Not set'}</span>
+                  <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
+                  <span>Postmark: {emailCapabilities.postmarkConfigured ? 'Ready' : 'Not set'}</span>
                 </div>
               </div>
             </div>
@@ -781,21 +926,11 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 type="button"
                 onClick={handleSendTestEmail}
                 disabled={saving}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3.5 py-2 text-xs font-semibold text-[#182235] hover:bg-slate-50 disabled:opacity-50"
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3.5 text-xs font-semibold text-[#182235] hover:bg-slate-50 disabled:opacity-50"
               >
                 <Mail className="h-3.5 w-3.5" />
                 Send Test Email
               </button>
-              {isAdmin && (
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Save Provider
-                </button>
-              )}
             </div>
           </form>
         </div>
@@ -804,129 +939,27 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
       {/* GROUP 3: ADVANCED */}
       {activeTab === 'advanced' && (
         <div className="space-y-6">
-          <form
-            onSubmit={handleSave}
-            className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5"
-          >
-            <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Team & Roles */}
+          <div className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5">
+            <div className="flex flex-wrap items-start justify-between gap-3">
               <div>
                 <h2 className="font-display text-base font-semibold text-[#182235]">
-                  Collection, Retention &amp; Regions
+                  Team &amp; Roles
                 </h2>
                 <p className="mt-0.5 text-xs text-[#64748B]">
-                  Fine-tune lookback windows, digest limits, retention, and regional coverage. Manage feeds and rules from Source Library and Categories &amp; Rules.
+                  Admins manage settings and access. Editors curate sources and run AI briefings. Viewers read archived intelligence.
                 </p>
               </div>
               {onReplayTour && (
                 <button
                   type="button"
                   onClick={onReplayTour}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3 py-1.5 text-xs font-semibold text-[#334155] hover:bg-slate-50"
+                  className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#E5EAF2] px-3 text-xs font-semibold text-[#334155] hover:bg-slate-50"
                 >
                   <Compass className="h-3.5 w-3.5" />
                   Replay Tour
                 </button>
               )}
-            </div>
-
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-              <div>
-                <label className="block text-xs font-semibold text-[#182235]">Lookback (Hours)</label>
-                <input
-                  type="number"
-                  min={6}
-                  max={168}
-                  value={lookbackHours}
-                  onChange={(e) => setLookbackHours(Number(e.target.value))}
-                  disabled={!isAdmin}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#182235]">Max Articles / Digest</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={100}
-                  value={maxArticles}
-                  onChange={(e) => setMaxArticles(Number(e.target.value))}
-                  disabled={!isAdmin}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#182235]">Retention (Days)</label>
-                <input
-                  type="number"
-                  min={7}
-                  max={365}
-                  value={retentionDays}
-                  onChange={(e) => setRetentionDays(Number(e.target.value))}
-                  disabled={!isAdmin}
-                  className="font-mono-tabular mt-1.5 w-full rounded-lg border border-[#E5EAF2] px-3 py-2 text-sm disabled:bg-slate-50"
-                />
-              </div>
-              <div>
-                <label className="block text-xs font-semibold text-[#182235]">If No New Stories</label>
-                <select
-                  value={noNewsBehavior}
-                  onChange={(e) => setNoNewsBehavior(e.target.value as NoNewsBehavior)}
-                  disabled={!isAdmin}
-                  className="mt-1.5 w-full rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-sm disabled:bg-slate-50"
-                >
-                  <option value="skip">Skip sending email</option>
-                  <option value="short_notice">Send short notice</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <div className="text-xs font-semibold text-[#182235]">Regions</div>
-              <div className="mt-2 flex flex-wrap gap-2">
-                {REGIONS.map((r) => {
-                  const selected = regions.includes(r.code);
-                  return (
-                    <button
-                      key={r.code}
-                      type="button"
-                      disabled={!isAdmin}
-                      onClick={() => toggleRegion(r.code)}
-                      className={`rounded-md border px-3 py-1.5 text-xs font-medium disabled:opacity-60 ${
-                        selected
-                          ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
-                          : 'border-[#E5EAF2] bg-white text-[#64748B] hover:bg-slate-50'
-                      }`}
-                    >
-                      {r.label}
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
-
-            {isAdmin && (
-              <div className="flex justify-end border-t border-[#E5EAF2] pt-4">
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
-                >
-                  <Save className="h-3.5 w-3.5" />
-                  Save Advanced Settings
-                </button>
-              </div>
-            )}
-          </form>
-
-          {/* Team & Roles */}
-          <div className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-5">
-            <div>
-              <h2 className="font-display text-base font-semibold text-[#182235]">
-                Team &amp; Roles
-              </h2>
-              <p className="mt-0.5 text-xs text-[#64748B]">
-                Admins manage settings and team access. Editors curate sources and briefings. Viewers read archived stories.
-              </p>
             </div>
 
             {isAdmin && (
@@ -939,7 +972,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   placeholder="Full name (optional)"
                   value={inviteName}
                   onChange={(e) => setInviteName(e.target.value)}
-                  className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-xs"
+                  className={INPUT_CLASS}
                 />
                 <input
                   type="email"
@@ -947,12 +980,12 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                   placeholder="colleague@company.com"
                   value={inviteEmail}
                   onChange={(e) => setInviteEmail(e.target.value)}
-                  className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-xs"
+                  className={INPUT_CLASS}
                 />
                 <select
                   value={inviteRole}
                   onChange={(e) => setInviteRole(e.target.value as WorkspaceRole)}
-                  className="rounded-lg border border-[#E5EAF2] bg-white px-3 py-2 text-xs"
+                  className={INPUT_CLASS}
                 >
                   <option value="editor">Editor</option>
                   <option value="viewer">Viewer</option>
@@ -961,10 +994,10 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                 <button
                   type="submit"
                   disabled={teamBusy}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-[#6558F5] px-3 py-2 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+                  className="inline-flex h-10 items-center justify-center gap-1.5 rounded-lg bg-[#6558F5] px-3 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
                 >
                   <UserPlus className="h-3.5 w-3.5" />
-                  Invite
+                  Invite Member
                 </button>
               </form>
             )}
@@ -1013,7 +1046,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             onChange={(e) =>
                               handleChangeRole(m.userId || m.email, e.target.value as WorkspaceRole)
                             }
-                            className="rounded-md border border-[#E5EAF2] bg-white px-2.5 py-1 text-xs font-medium"
+                            className="h-9 rounded-md border border-[#E5EAF2] bg-white px-2.5 text-xs font-medium"
                           >
                             <option value="admin">Admin</option>
                             <option value="editor">Editor</option>
@@ -1024,7 +1057,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                               type="button"
                               onClick={() => handleIssueResetToken(m.userId || m.email)}
                               disabled={teamBusy}
-                              className="rounded-md border border-[#E5EAF2] px-2.5 py-1 text-xs font-medium text-[#334155] hover:bg-slate-50"
+                              className="h-9 rounded-md border border-[#E5EAF2] px-2.5 text-xs font-medium text-[#334155] hover:bg-slate-50"
                             >
                               Reset Code
                             </button>
@@ -1034,7 +1067,7 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
                             onClick={() => handleRemoveMember(m.userId || m.email)}
                             disabled={teamBusy}
                             aria-label="Remove member"
-                            className="rounded-md p-1.5 text-slate-400 hover:bg-red-50 hover:text-[#DC5555]"
+                            className="rounded-md p-2 text-slate-400 hover:bg-red-50 hover:text-[#DC5555]"
                           >
                             <Trash2 className="h-3.5 w-3.5" />
                           </button>
@@ -1049,17 +1082,183 @@ export const SettingsPage: React.FC<SettingsPageProps> = ({
             )}
           </div>
 
-          {/* Execution Logs */}
-          <div className="rounded-xl border border-[#E5EAF2] bg-white p-6 space-y-4">
-            <div>
-              <h2 className="font-display text-base font-semibold text-[#182235]">
-                Execution Logs
-              </h2>
-              <p className="mt-0.5 text-xs text-[#64748B]">
-                History of manual and scheduled collection runs.
-              </p>
-            </div>
-            <ExecutionLogs logs={logs} />
+          {/* Collapsible Technical Collection Controls */}
+          <form
+            onSubmit={handleSave}
+            className="rounded-xl border border-[#E5EAF2] bg-white overflow-hidden"
+          >
+            <button
+              type="button"
+              onClick={() => setShowTechControls((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-4 px-6 py-4 text-left hover:bg-[#F8FAFC]"
+            >
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#182235]">
+                  Technical Collection Controls
+                </h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  Lookback window ({lookbackHours}h), digest cap ({maxArticles} articles), retention ({retentionDays} days), and regional coverage ({regions.length}).
+                </p>
+              </div>
+              {showTechControls ? (
+                <ChevronUp className="h-4 w-4 shrink-0 text-[#64748B]" />
+              ) : (
+                <ChevronDown className="h-4 w-4 shrink-0 text-[#64748B]" />
+              )}
+            </button>
+
+            {showTechControls && (
+              <div className="border-t border-[#E5EAF2] p-6 space-y-5">
+                <div className="grid gap-5 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-[#182235]">
+                      Lookback (Hours)
+                    </label>
+                    <p className="text-[11px] text-[#64748B]">Age window for collection.</p>
+                    <input
+                      type="number"
+                      min={6}
+                      max={168}
+                      value={lookbackHours}
+                      onChange={(e) => setLookbackHours(Number(e.target.value))}
+                      disabled={!isAdmin}
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-[#182235]">
+                      Max Articles / Digest
+                    </label>
+                    <p className="text-[11px] text-[#64748B]">Cap per scheduled email.</p>
+                    <input
+                      type="number"
+                      min={5}
+                      max={100}
+                      value={maxArticles}
+                      onChange={(e) => setMaxArticles(Number(e.target.value))}
+                      disabled={!isAdmin}
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-[#182235]">
+                      Retention (Days)
+                    </label>
+                    <p className="text-[11px] text-[#64748B]">Archive history window.</p>
+                    <input
+                      type="number"
+                      min={7}
+                      max={365}
+                      value={retentionDays}
+                      onChange={(e) => setRetentionDays(Number(e.target.value))}
+                      disabled={!isAdmin}
+                      className={`${INPUT_CLASS} font-mono-tabular`}
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-semibold text-[#182235]">
+                      If No New Stories
+                    </label>
+                    <p className="text-[11px] text-[#64748B]">Behavior on quiet days.</p>
+                    <select
+                      value={noNewsBehavior}
+                      onChange={(e) => setNoNewsBehavior(e.target.value as NoNewsBehavior)}
+                      disabled={!isAdmin}
+                      className={INPUT_CLASS}
+                    >
+                      <option value="skip">Skip sending email</option>
+                      <option value="short_notice">Send short notice</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="space-y-2">
+                  <div>
+                    <div className="text-xs font-semibold text-[#182235]">Regions</div>
+                    <p className="text-[11px] text-[#64748B]">
+                      Geographic coverage included in briefings and collection.
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {REGIONS.map((r) => {
+                      const selected = regions.includes(r.code);
+                      return (
+                        <button
+                          key={r.code}
+                          type="button"
+                          disabled={!isAdmin}
+                          onClick={() => toggleRegion(r.code)}
+                          className={`h-9 rounded-md border px-3 text-xs font-medium disabled:opacity-60 ${
+                            selected
+                              ? 'border-[#6558F5] bg-[#F5F4FF] text-[#6558F5]'
+                              : 'border-[#E5EAF2] bg-white text-[#64748B] hover:bg-slate-50'
+                          }`}
+                        >
+                          {r.label}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+            )}
+          </form>
+
+          {/* Collapsible Execution Logs */}
+          <div className="rounded-xl border border-[#E5EAF2] bg-white overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setShowLogs((prev) => !prev)}
+              className="flex w-full items-center justify-between gap-4 px-6 py-4 text-left hover:bg-[#F8FAFC]"
+            >
+              <div>
+                <h2 className="font-display text-base font-semibold text-[#182235]">
+                  Execution Logs
+                </h2>
+                <p className="mt-0.5 text-xs text-[#64748B]">
+                  {logs.length} recorded manual and scheduled collection runs.
+                </p>
+              </div>
+              {showLogs ? (
+                <ChevronUp className="h-4 w-4 shrink-0 text-[#64748B]" />
+              ) : (
+                <ChevronDown className="h-4 w-4 shrink-0 text-[#64748B]" />
+              )}
+            </button>
+            {showLogs && (
+              <div className="border-t border-[#E5EAF2] p-6">
+                <ExecutionLogs logs={logs} />
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Sticky Save Bar (visible whenever changes are pending) */}
+      {isAdmin && isDirty && (
+        <div className="sticky bottom-4 z-20 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[#182235]/15 bg-[#0B1220] px-5 py-3.5 text-white shadow-lg">
+          <div className="text-xs font-medium text-slate-200">
+            You have unsaved changes to your workspace settings.
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={saving}
+              onClick={handleDiscard}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-white/20 bg-white/5 px-3.5 text-xs font-medium text-white hover:bg-white/10 disabled:opacity-50"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              Discard
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={persistSettings}
+              className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-[#6558F5] px-4 text-xs font-semibold text-white hover:bg-[#5446E6] disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" />
+              {saving ? 'Saving…' : 'Save Changes'}
+            </button>
           </div>
         </div>
       )}

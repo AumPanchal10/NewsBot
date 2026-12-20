@@ -68,18 +68,26 @@ describe('Weekly trend movement indicator', () => {
     assert.equal(dubbing.previousCount, 2);
     assert.equal(dubbing.currentCount, 4); // duplicate tracking URL excluded!
     assert.equal(dubbing.currentPublisherCount, 4);
+    assert.equal(dubbing.percentChange, 100);
+    assert.equal(dubbing.dailySeries?.length, 7);
+    assert.equal(
+      dubbing.dailySeries?.reduce((sum, p) => sum + p.count, 0),
+      dubbing.currentCount
+    );
     assert.equal(dubbing.movement, 'Rising');
 
     const video = report.rows.find((r) => r.clusterId === 'ai-video');
     assert.ok(video);
     assert.equal(video.previousCount, 4);
     assert.equal(video.currentCount, 1);
+    assert.equal(video.percentChange, -75);
     assert.equal(video.movement, 'Declining');
 
     const ctv = report.rows.find((r) => r.clusterId === 'personalized-ads');
     assert.ok(ctv);
     assert.equal(ctv.previousCount, 0);
     assert.equal(ctv.currentCount, 2);
+    assert.equal(ctv.percentChange, null);
     assert.equal(ctv.movement, 'New');
   });
 

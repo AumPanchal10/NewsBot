@@ -1,6 +1,9 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { ExternalLink, Loader2, Sparkles, X } from 'lucide-react';
+import { ExternalLink, Minus, Sparkles, TrendingDown, TrendingUp, X } from 'lucide-react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
 import { api } from '../lib/api';
+import { TrendSparkline, type SparklinePoint } from './TrendSparkline';
+import { Badge, Button, ProgressIndicator } from './ui';
 import {
   computeIndustryRelevance,
   computeIntelligenceScore,
@@ -13,6 +16,7 @@ import type {
   ArticleRecord,
   RelevanceConfidence,
   TrendClassification,
+  TrendMovementStatus,
   TrendSupportingArticle,
 } from '../shared/types';
 
@@ -26,6 +30,10 @@ export interface SelectedTrendView {
   publisherCount: number;
   publishers: string[];
   timeHorizon?: string;
+  movement?: TrendMovementStatus;
+  percentChange?: number | null;
+  delta?: number;
+  dailySeries?: SparklinePoint[];
   whatChanged: string;
   potentialImplication: string;
   suggestedInvestigation: string;
@@ -57,6 +65,11 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
   const [errorById, setErrorById] = useState<Record<string, string>>({});
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
+  const drawerRef = useDialogFocus<HTMLElement>({
+    open: Boolean(trend),
+    onClose,
+  });
+
   useEffect(() => {
     if (!trend) return;
     setErrorById({});
@@ -65,13 +78,7 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
       return Boolean(rec?.aiAnalysis || localAnalyses[sa.sourceArticleId]);
     });
     setExpandedId(firstWithAnalysis?.sourceArticleId || null);
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onClose();
-    };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [trend, archive, onClose]);
+  }, [trend, archive]);
 
   const resolvedArticles = useMemo(() => {
     if (!trend) return [];
@@ -87,6 +94,27 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
 
   const isMultiSource =
     trend.classification !== 'single-source-development' && trend.publisherCount >= 2;
+  const confScore =
+    typeof trend.confidenceScore === 'number'
+      ? Math.max(0, Math.min(100, Math.round(trend.confidenceScore)))
+      : trend.confidence === 'High'
+        ? 82
+        : trend.confidence === 'Medium'
+          ? 62
+          : 38;
+
+  const movementTone =
+    trend.movement === 'Rising'
+      ? 'success'
+      : trend.movement === 'Declining'
+        ? 'danger'
+        : trend.movement === 'New'
+          ? 'accent'
+          : trend.movement === 'Single-source'
+            ? 'warning'
+            : 'neutral';
+
+  const progressTone = confScore >= 75 ? 'success' : confScore >= 55 ? 'accent' : 'neutral';
 
   const handleAnalyze = async (articleId: string) => {
     setAnalyzingId(articleId);
@@ -115,7 +143,7 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1220]/50 p-4 backdrop-blur-[1px]"
+      className="ds-animate-fade-in fixed inset-0 z-50 flex justify-end bg-[#0B1220]/45 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="trend-detail-title"
@@ -123,100 +151,141 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[#E5EAF2] bg-white shadow-2xl">
-        {/* Header */}
-        <div className="flex items-start justify-between gap-4 border-b border-[#E5EAF2] bg-[#F8FAFC] px-6 py-5">
-          <div className="space-y-1.5">
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-[11px] font-semibold">
-              <span className={isMultiSource ? 'text-[#6558F5]' : 'text-[#B45309]'}>
+      <aside
+        ref={drawerRef}
+        tabIndex={-1}
+        className="ds-animate-slide-in-right flex h-full w-full max-w-2xl flex-col border-l border-[var(--border-hairline)] bg-white shadow-2xl focus:outline-none"
+      >
+        {/* Drawer Header */}
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-hairline)] px-6 py-5 sm:px-7">
+          <div className="space-y-2 min-w-0">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+              <Badge tone={isMultiSource ? 'accent' : 'warning'} dot>
                 {isMultiSource ? 'Multi-publisher trend' : 'Single-source development'}
-              </span>
-              <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
-              {typeof trend.confidenceScore === 'number' ? (
-                <span className="font-mono-tabular text-[#182235]">
-                  {trend.confidenceScore}/100 confidence
-                </span>
-              ) : trend.confidence ? (
-                <span className="text-[#182235]">{trend.confidence} confidence</span>
-              ) : null}
-              <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
-              <span className="text-[#64748B]">
-                {trend.publisherCount} {trend.publisherCount === 1 ? 'publisher' : 'publishers'}
-              </span>
+              </Badge>
+              {trend.movement && (
+                <>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <Badge tone={movementTone}>
+                    {trend.movement === 'Rising' && <TrendingUp className="h-3.5 w-3.5" />}
+                    {trend.movement === 'Declining' && <TrendingDown className="h-3.5 w-3.5" />}
+                    {trend.movement === 'Stable' && <Minus className="h-3.5 w-3.5" />}
+                    {trend.movement}
+                    {typeof trend.percentChange === 'number'
+                      ? ` (${trend.percentChange > 0 ? '+' : ''}${trend.percentChange}%)`
+                      : ''}
+                  </Badge>
+                </>
+              )}
               {trend.timeHorizon && (
                 <>
-                  <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
-                  <span className="text-[#64748B]">{trend.timeHorizon}</span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span className="ds-meta">{trend.timeHorizon}</span>
                 </>
               )}
               {trend.isAiGenerated && (
                 <>
-                  <span aria-hidden="true" className="text-[#CBD5E1]">·</span>
-                  <span className="font-normal text-[#64748B]">AI synthesis</span>
+                  <span aria-hidden="true" className="text-slate-300">·</span>
+                  <span className="ds-meta">AI synthesis</span>
                 </>
               )}
             </div>
-            <h2
-              id="trend-detail-title"
-              className="font-display text-xl font-bold leading-snug text-[#182235]"
-            >
+            <h2 id="trend-detail-title" className="ds-section-title text-[20px]">
               {trend.title}
             </h2>
-            <p className="text-xs text-[#64748B]">
-              Supporting publishers: <span className="font-medium text-[#334155]">{trend.publishers.join(', ')}</span>
-              {trend.confidenceReason ? ` · ${trend.confidenceReason}` : ''}
-            </p>
+            <p className="ds-meta">{trend.publishers.join(', ')}</p>
           </div>
-          <button
-            type="button"
+          <Button
+            variant="secondary"
+            size="sm"
             onClick={onClose}
-            aria-label="Close trend detail"
-            className="rounded-lg border border-[#E5EAF2] bg-white p-1.5 text-[#64748B] hover:bg-slate-50 hover:text-[#182235]"
+            aria-label="Close trend detail drawer"
+            className="h-9 w-9 p-0 shrink-0"
           >
             <X className="h-4 w-4" />
-          </button>
+          </Button>
         </div>
 
-        {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto px-6 py-5 space-y-6">
-          {/* Decision Guidance */}
-          <div className="grid gap-3 sm:grid-cols-3">
-            <div className="rounded-xl border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
-                What changed?
+        {/* Scrollable Drawer Body */}
+        <div className="flex-1 overflow-y-auto px-6 py-6 sm:px-7 space-y-6">
+          {/* Metrics & Real Sparkline */}
+          <div className="space-y-5 border-b border-[var(--border-hairline)] pb-6">
+            <div className="grid grid-cols-2 gap-6 sm:grid-cols-3">
+              <div>
+                <div className="ds-meta">Independent publishers</div>
+                <div className="font-mono-tabular mt-1 text-2xl font-bold text-[var(--text-primary)]">
+                  {trend.publisherCount}
+                </div>
               </div>
-              <p className="text-xs leading-relaxed text-[#334155]">{trend.whatChanged}</p>
-            </div>
-            <div className="rounded-xl border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#64748B]">
-                Potential implication
+              <div>
+                <div className="ds-meta">Supporting stories</div>
+                <div className="font-mono-tabular mt-1 text-2xl font-bold text-[var(--text-primary)]">
+                  {resolvedArticles.length}
+                </div>
               </div>
-              <p className="text-xs leading-relaxed text-[#334155]">{trend.potentialImplication}</p>
-            </div>
-            <div className="rounded-xl border border-[#6558F5]/25 bg-[#F5F4FF] p-3.5 space-y-1">
-              <div className="text-[11px] font-semibold uppercase tracking-wide text-[#6558F5]">
-                Suggested investigation
+              <div className="col-span-2 sm:col-span-1 space-y-1.5">
+                <ProgressIndicator
+                  value={confScore}
+                  max={100}
+                  label="Confidence"
+                  showValue
+                  tone={progressTone}
+                />
+                {trend.confidenceReason && (
+                  <p className="text-[12px] leading-snug text-[var(--text-muted)]">
+                    {trend.confidenceReason}
+                  </p>
+                )}
               </div>
-              <p className="text-xs leading-relaxed text-[#182235]">{trend.suggestedInvestigation}</p>
             </div>
+
+            {trend.dailySeries && trend.dailySeries.length > 0 && (
+              <div className="pt-1">
+                <div className="mb-1.5 flex items-baseline justify-between ds-meta">
+                  <span>7-day deduplicated coverage</span>
+                  {typeof trend.delta === 'number' && (
+                    <span className="font-mono-tabular">
+                      {trend.delta > 0 ? `+${trend.delta}` : trend.delta} vs. prior week
+                    </span>
+                  )}
+                </div>
+                <TrendSparkline points={trend.dailySeries} movement={trend.movement} height={72} />
+              </div>
+            )}
           </div>
 
-          <p className="text-[11px] text-[#64748B]">
-            Confidence scores are illustrative indicators based on publisher diversity, recency, and coverage volume. Implications are analytical assessments, not confirmed industry outcomes or official Paramount initiatives.
-          </p>
-
-          {/* Supporting Articles & Individual Analyses */}
-          <section className="space-y-3">
-            <div className="flex items-baseline justify-between gap-2">
-              <h3 className="font-display text-sm font-semibold text-[#182235]">
-                Supporting Developments ({resolvedArticles.length})
-              </h3>
-              <span className="text-[11px] text-[#64748B]">
-                Open any story or inspect its individual AI analysis below
-              </span>
+          {/* Decision Guidance */}
+          <div className="space-y-4 border-b border-[var(--border-hairline)] pb-6">
+            <div>
+              <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">What changed?</h3>
+              <p className="ds-body mt-1">{trend.whatChanged}</p>
             </div>
+            <div>
+              <h3 className="text-[13px] font-semibold text-[var(--text-primary)]">
+                Potential industry implication
+              </h3>
+              <p className="ds-body mt-1">{trend.potentialImplication}</p>
+            </div>
+            <div className="rounded-xl bg-[var(--bg-surface-accent)] px-4 py-3.5">
+              <h3 className="text-[13px] font-semibold text-[var(--accent-primary)]">
+                Suggested investigation
+              </h3>
+              <p className="mt-1 text-[14px] leading-relaxed text-[var(--text-primary)]">
+                {trend.suggestedInvestigation}
+              </p>
+            </div>
+            <p className="ds-meta">
+              Confidence scores reflect publisher diversity, recency, and coverage volume. Implications are analytical assessments, not official Paramount initiatives.
+            </p>
+          </div>
 
-            <div className="space-y-3">
+          {/* Supporting Developments */}
+          <section className="space-y-3">
+            <h3 className="ds-section-title text-[18px]">
+              Supporting Developments ({resolvedArticles.length})
+            </h3>
+
+            <div className="divide-y divide-[var(--border-hairline)]">
               {resolvedArticles.map(({ supporting, record, analysis }) => {
                 const intel = record ? computeIntelligenceScore(record) : null;
                 const rel = record ? computeIndustryRelevance(record) : null;
@@ -225,14 +294,13 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
                 const errText = errorById[supporting.sourceArticleId];
 
                 return (
-                  <article
-                    key={supporting.sourceArticleId}
-                    className="rounded-xl border border-[#E5EAF2] bg-white p-4 space-y-3"
-                  >
+                  <article key={supporting.sourceArticleId} className="py-5 first:pt-2 space-y-3">
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div className="min-w-0 flex-1 space-y-1">
-                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[#64748B]">
-                          <span className="font-semibold text-[#334155]">{supporting.publisher}</span>
+                      <div className="min-w-0 flex-1 space-y-1.5">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 ds-meta">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            {supporting.publisher}
+                          </span>
                           {supporting.publicationDate && (
                             <>
                               <span aria-hidden="true">·</span>
@@ -244,17 +312,17 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
                           {rel && (
                             <>
                               <span aria-hidden="true">·</span>
-                              <span
-                                className={
+                              <Badge
+                                tone={
                                   rel.level === 'High'
-                                    ? 'font-semibold text-[#E11D48]'
+                                    ? 'danger'
                                     : rel.level === 'Medium'
-                                      ? 'font-semibold text-[#6558F5]'
-                                      : 'text-[#64748B]'
+                                      ? 'accent'
+                                      : 'neutral'
                                 }
                               >
                                 {rel.label}
-                              </span>
+                              </Badge>
                             </>
                           )}
                         </div>
@@ -262,123 +330,118 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
                           href={supporting.articleUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="inline-flex items-baseline gap-1.5 text-sm font-semibold leading-snug text-[#182235] hover:text-[#6558F5]"
+                          className="ds-article-title inline-flex items-baseline gap-1.5 hover:text-[var(--accent-primary)]"
                         >
                           <span>{supporting.headline}</span>
-                          <ExternalLink className="h-3 w-3 shrink-0 self-center text-[#94A3B8]" />
+                          <ExternalLink className="h-3.5 w-3.5 shrink-0 self-center text-slate-400" />
                         </a>
                         {record?.description && (
-                          <p className="text-xs leading-relaxed text-[#475569] line-clamp-2">
-                            {record.description}
-                          </p>
+                          <p className="ds-body text-[14px] line-clamp-2">{record.description}</p>
                         )}
                       </div>
 
                       <div className="flex shrink-0 flex-col items-end gap-2">
                         {intel && (
-                          <span className="font-mono-tabular text-xs font-semibold text-[#6558F5]">
+                          <span className="font-mono-tabular text-[13px] font-semibold text-[var(--accent-primary)]">
                             {intel.total}/100
                           </span>
                         )}
                         {analysis ? (
-                          <button
-                            type="button"
+                          <Button
+                            variant="subtle"
+                            size="sm"
+                            icon={<Sparkles className="h-3.5 w-3.5" />}
                             onClick={() =>
                               setExpandedId(isExpanded ? null : supporting.sourceArticleId)
                             }
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#6558F5]/40 bg-[#F5F4FF] px-2.5 py-1 text-[11px] font-semibold text-[#6558F5] hover:bg-indigo-100"
                           >
-                            <Sparkles className="h-3 w-3" />
                             {isExpanded ? 'Hide Analysis' : 'View Analysis'}
-                          </button>
+                          </Button>
                         ) : record && canAnalyze ? (
-                          <button
-                            type="button"
-                            disabled={isLoading || budgetExceeded}
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            loading={isLoading}
+                            disabled={budgetExceeded}
+                            icon={<Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />}
                             onClick={() => handleAnalyze(supporting.sourceArticleId)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-[#E5EAF2] bg-white px-2.5 py-1 text-[11px] font-medium text-[#334155] hover:bg-slate-50 disabled:opacity-50"
                           >
-                            {isLoading ? (
-                              <Loader2 className="h-3 w-3 animate-spin text-[#6558F5]" />
-                            ) : (
-                              <Sparkles className="h-3 w-3 text-[#6558F5]" />
-                            )}
                             {isLoading ? 'Analyzing…' : 'Analyze Article'}
-                          </button>
+                          </Button>
                         ) : (
-                          <span className="text-[11px] text-[#94A3B8]">
-                            {record ? 'Not analyzed yet' : 'Archived outside current view'}
+                          <span className="ds-meta">
+                            {record ? 'Not analyzed yet' : 'Outside current view'}
                           </span>
                         )}
                       </div>
                     </div>
 
                     {errText && (
-                      <div className="rounded-lg border border-[#DC5555]/30 bg-red-50 px-3 py-2 text-xs text-[#991B1B]">
+                      <div className="rounded-lg border border-[#D14343]/25 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-[13px] text-[var(--status-danger)]">
                         {errText}
                       </div>
                     )}
 
                     {analysis && isExpanded && (
-                      <div className="space-y-3 rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3.5 text-xs">
-                        <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#64748B]">
-                          <span className="font-semibold text-[#182235]">
+                      <div className="space-y-3 rounded-xl bg-[var(--bg-surface-subtle)] p-4 text-[13.5px]">
+                        <div className="flex flex-wrap items-center justify-between gap-2 ds-meta">
+                          <span className="font-semibold text-[var(--text-primary)]">
                             Individual Article Analysis
                           </span>
-                          <span>AI-generated interpretation (not verified reporting)</span>
+                          <span>AI-generated interpretation</span>
                         </div>
-
-                        <div className="space-y-1">
-                          <div className="font-semibold text-[#182235]">Why it matters</div>
-                          <p className="leading-relaxed text-[#475569]">
-                            {analysis.whyItMatters.whyItMatters}
-                          </p>
-                        </div>
-
+                        <p className="leading-relaxed text-[var(--text-secondary)]">
+                          <span className="font-semibold text-[var(--text-primary)]">
+                            Why it matters:{' '}
+                          </span>
+                          {analysis.whyItMatters.whyItMatters}
+                        </p>
                         {analysis.relevanceAssessment && (
-                          <div className="rounded-md border border-[#E5EAF2] bg-white px-3 py-2 text-[11px] text-[#475569]">
-                            <span className="font-semibold text-[#182235]">
+                          <p className="text-[13px] text-[var(--text-secondary)]">
+                            <span className="font-semibold text-[var(--text-primary)]">
                               AI-generated evidence summary:{' '}
                             </span>
                             {analysis.relevanceAssessment.supportingEvidence ||
                               analysis.relevanceAssessment.evidenceQuote ||
                               'See linked source report.'}
-                          </div>
+                          </p>
                         )}
-
                         <div className="grid gap-3 sm:grid-cols-2">
                           <div>
-                            <div className="font-semibold text-[#21A67A]">Opportunities</div>
-                            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[#475569]">
+                            <div className="text-[13px] font-semibold text-[var(--status-success)]">
+                              Opportunities
+                            </div>
+                            <ul className="mt-1 list-disc space-y-1 pl-4 text-[13px] text-[var(--text-secondary)]">
                               {analysis.industryImpact.opportunities.slice(0, 3).map((item, i) => (
                                 <li key={i}>{item}</li>
                               ))}
                             </ul>
                           </div>
                           <div>
-                            <div className="font-semibold text-[#DC5555]">Risks</div>
-                            <ul className="mt-1 list-disc space-y-0.5 pl-4 text-[#475569]">
+                            <div className="text-[13px] font-semibold text-[var(--status-danger)]">
+                              Risks
+                            </div>
+                            <ul className="mt-1 list-disc space-y-1 pl-4 text-[13px] text-[var(--text-secondary)]">
                               {analysis.industryImpact.risks.slice(0, 3).map((item, i) => (
                                 <li key={i}>{item}</li>
                               ))}
                             </ul>
                           </div>
                         </div>
-
                         {analysis.paramountRelevance && (
-                          <div className="rounded-md border border-[#E5EAF2] bg-white p-3 space-y-1.5">
-                            <div className="flex flex-wrap items-center justify-between gap-2">
-                              <span className="font-semibold text-[#182235]">
-                                Potential Paramount implications
-                              </span>
-                              <span className="text-[11px] text-[#64748B]">
-                                {analysis.paramountRelevance.disclaimer || PARAMOUNT_RELEVANCE_DISCLAIMER}
+                          <div className="border-t border-[var(--border-hairline)] pt-3 space-y-1.5">
+                            <div className="text-[12.5px] font-semibold text-[var(--text-primary)]">
+                              Potential Paramount implications{' '}
+                              <span className="font-normal text-[var(--text-muted)]">
+                                — {analysis.paramountRelevance.disclaimer || PARAMOUNT_RELEVANCE_DISCLAIMER}
                               </span>
                             </div>
-                            <div className="grid gap-1.5 sm:grid-cols-2 text-[11px] text-[#475569]">
+                            <div className="grid gap-2 sm:grid-cols-2 text-[12.5px] text-[var(--text-secondary)]">
                               {PARAMOUNT_DIMENSIONS.map((dim) => (
                                 <div key={dim.key}>
-                                  <span className="font-medium text-[#334155]">{dim.label}: </span>
+                                  <span className="font-medium text-[var(--text-primary)]">
+                                    {dim.label}:{' '}
+                                  </span>
                                   {analysis.paramountRelevance?.[dim.key]}
                                 </div>
                               ))}
@@ -394,17 +457,13 @@ export const TrendDetailModal: React.FC<TrendDetailModalProps> = ({
           </section>
         </div>
 
-        {/* Footer */}
-        <div className="flex items-center justify-end border-t border-[#E5EAF2] bg-[#F8FAFC] px-6 py-3">
-          <button
-            type="button"
-            onClick={onClose}
-            className="rounded-lg border border-[#E5EAF2] bg-white px-4 py-1.5 text-xs font-semibold text-[#182235] hover:bg-slate-50"
-          >
+        {/* Drawer Footer */}
+        <div className="flex items-center justify-end border-t border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-6 py-3.5 sm:px-7">
+          <Button variant="secondary" size="md" onClick={onClose}>
             Close
-          </button>
+          </Button>
         </div>
-      </div>
+      </aside>
     </div>
   );
 };

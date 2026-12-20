@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { Menu, Play } from 'lucide-react';
+import { AlertCircle, CheckCircle2, Info, Menu, Play, X } from 'lucide-react';
 import type { User } from 'firebase/auth';
 import { CategoryManager } from './components/CategoryManager';
 import { DigestPreview } from './components/DigestPreview';
@@ -11,6 +11,7 @@ import { Sidebar, type NavPage } from './components/Sidebar';
 import { SignInView } from './components/SignInView';
 import { SourceLibrary } from './components/SourceLibrary';
 import { SpotlightTour } from './components/SpotlightTour';
+import { Button, DashboardSkeleton } from './components/ui';
 import {
   api,
   setApiSessionToken,
@@ -339,10 +340,62 @@ export default function App() {
     }
   };
 
+  const dismissToast = (id: number) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
+
+  const renderToastStack = () => (
+    <div
+      className="fixed bottom-5 right-5 z-50 flex max-w-sm flex-col gap-2.5"
+      aria-live="polite"
+      aria-atomic="false"
+    >
+      {toasts.map((t) => (
+        <div
+          key={t.id}
+          role="status"
+          className={`ds-animate-toast-in flex items-start gap-2.5 rounded-xl border px-4 py-3 text-[13px] font-medium shadow-lg ${
+            t.tone === 'success'
+              ? 'border-[#1F9D73]/25 bg-white text-[var(--text-primary)]'
+              : t.tone === 'error'
+                ? 'border-[#D14343]/25 bg-[var(--status-danger-soft)] text-[#991B1B]'
+                : 'border-slate-700 bg-[var(--bg-sidebar-deep)] text-white'
+          }`}
+        >
+          {t.tone === 'success' ? (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-success)]" />
+          ) : t.tone === 'error' ? (
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[var(--status-danger)]" />
+          ) : (
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-[#21B8D5]" />
+          )}
+          <span className="flex-1 leading-snug">{t.text}</span>
+          <button
+            type="button"
+            onClick={() => dismissToast(t.id)}
+            aria-label="Dismiss notification"
+            className={`-mr-1 -mt-0.5 rounded-md p-1 transition-colors ${
+              t.tone === 'info'
+                ? 'text-slate-400 hover:bg-white/10 hover:text-white'
+                : 'text-slate-400 hover:bg-slate-100 hover:text-slate-700'
+            }`}
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+    </div>
+  );
+
   if (!authChecked) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-[#F5F7FB] text-sm text-[#64748B]">
-        Preparing workspace…
+      <div className="flex min-h-screen bg-[var(--bg-canvas)]">
+        <div className="hidden w-[256px] bg-[var(--bg-sidebar)] lg:block" />
+        <div className="flex-1 p-6 sm:p-8">
+          <div className="mx-auto max-w-[1280px]">
+            <DashboardSkeleton />
+          </div>
+        </div>
       </div>
     );
   }
@@ -361,39 +414,19 @@ export default function App() {
           onPasswordLogin={handlePasswordLogin}
           onGoogleSignIn={handleGoogleSignIn}
         />
-        <div className="fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-2">
-          {toasts.map((t) => (
-            <div
-              key={t.id}
-              role="status"
-              className={`rounded-lg border px-4 py-3 text-xs font-medium shadow-lg ${
-                t.tone === 'success'
-                  ? 'border-[#21A67A]/40 bg-white text-[#182235]'
-                  : t.tone === 'error'
-                    ? 'border-[#DC5555]/40 bg-red-50 text-[#991B1B]'
-                    : 'border-[#E5EAF2] bg-[#111827] text-white'
-              }`}
-            >
-              {t.text}
-            </div>
-          ))}
-        </div>
+        {renderToastStack()}
       </>
     );
   }
 
   if (loadingWorkspace || !state) {
     return (
-      <div className="flex min-h-screen bg-[#F5F7FB]">
-        <div className="hidden w-[256px] bg-[#111827] lg:block" />
-        <div className="flex-1 p-8 space-y-6">
-          <div className="h-10 w-64 animate-pulse rounded-lg bg-slate-200" />
-          <div className="grid gap-4 sm:grid-cols-4">
-            {[1, 2, 3, 4].map((i) => (
-              <div key={i} className="h-28 animate-pulse rounded-xl bg-white border border-[#E5EAF2]" />
-            ))}
+      <div className="flex min-h-screen bg-[var(--bg-canvas)]">
+        <div className="hidden w-[256px] bg-[var(--bg-sidebar)] lg:block" />
+        <div className="flex-1 p-6 sm:p-8">
+          <div className="mx-auto max-w-[1280px]">
+            <DashboardSkeleton />
           </div>
-          <div className="h-80 animate-pulse rounded-xl bg-white border border-[#E5EAF2]" />
         </div>
       </div>
     );
@@ -410,7 +443,7 @@ export default function App() {
   const canCollect = (state.role || 'admin') !== 'viewer';
 
   return (
-    <div className="flex min-h-screen bg-[#F5F7FB] text-[#182235]">
+    <div className="flex min-h-screen bg-[var(--bg-canvas)] text-[var(--text-primary)]">
       <Sidebar
         activePage={resolvedPage}
         onNavigate={handleNavigate}
@@ -427,35 +460,36 @@ export default function App() {
       />
 
       <div className="flex min-w-0 flex-1 flex-col">
-        {/* Clean Top Header: Breadcrumb + Single Global Collect Now Action */}
-        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-[#E5EAF2] bg-white px-4 py-3 sm:px-7">
+        {/* Clean Top Header */}
+        <header className="sticky top-0 z-20 flex items-center justify-between gap-4 border-b border-[var(--border-hairline)] bg-white/95 px-5 py-3.5 backdrop-blur-sm sm:px-8">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen(true)}
               aria-label="Open navigation menu"
-              className="rounded-lg border border-[#E5EAF2] p-2 text-[#182235] lg:hidden"
+              className="rounded-lg border border-[var(--border-hairline)] p-2 text-[var(--text-primary)] lg:hidden"
             >
               <Menu className="h-4 w-4" />
             </button>
-            <div className="truncate text-xs font-medium text-[#64748B]">
+            <div className="truncate text-[13px] font-medium text-[var(--text-secondary)]">
               <span>{state.activeWorkspaceName || 'AI Intelligence Daily'}</span>
               <span aria-hidden="true"> / </span>
-              <span className="font-semibold text-[#182235]">{PAGE_TITLES[resolvedPage]}</span>
+              <span className="font-semibold text-[var(--text-primary)]">{PAGE_TITLES[resolvedPage]}</span>
             </div>
           </div>
 
           {state.settings.setupCompleted && resolvedPage !== 'wizard' && canCollect && (
-            <button
-              type="button"
+            <Button
+              variant="primary"
+              size="md"
               data-tour="collect-btn"
+              loading={isCollecting}
+              icon={<Play className="h-3.5 w-3.5" />}
               onClick={handleRunCollection}
-              disabled={isCollecting}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-[#6558F5] px-3.5 py-2 text-xs font-semibold text-white transition-colors hover:bg-[#5446E6] disabled:opacity-60 whitespace-nowrap shrink-0"
+              className="shrink-0"
             >
-              <Play className="h-3.5 w-3.5" />
               {isCollecting ? 'Collecting…' : 'Collect Now'}
-            </button>
+            </Button>
           )}
         </header>
 
@@ -657,23 +691,7 @@ export default function App() {
       />
 
       {/* Toast Stack */}
-      <div className="fixed bottom-4 right-4 z-50 flex max-w-sm flex-col gap-2">
-        {toasts.map((t) => (
-          <div
-            key={t.id}
-            role="status"
-            className={`rounded-lg border px-4 py-3 text-xs font-medium shadow-lg ${
-              t.tone === 'success'
-                ? 'border-[#21A67A]/40 bg-white text-[#182235]'
-                : t.tone === 'error'
-                  ? 'border-[#DC5555]/40 bg-red-50 text-[#991B1B]'
-                  : 'border-[#E5EAF2] bg-[#111827] text-white'
-            }`}
-          >
-            {t.text}
-          </div>
-        ))}
-      </div>
+      {renderToastStack()}
     </div>
   );
 }

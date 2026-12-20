@@ -1,5 +1,7 @@
 import React from 'react';
 import { AlertTriangle, X } from 'lucide-react';
+import { useDialogFocus } from '../hooks/useDialogFocus';
+import { Button } from './ui';
 
 interface ConfirmDialogProps {
   open: boolean;
@@ -24,40 +26,57 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
   onConfirm,
   onCancel,
 }) => {
+  const dialogRef = useDialogFocus<HTMLDivElement>({
+    open,
+    onClose: loading ? () => undefined : onCancel,
+    closeOnEscape: !loading,
+  });
+
   if (!open) return null;
 
   return (
     <div
-      className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4 backdrop-blur-[2px]"
+      className="ds-animate-fade-in fixed inset-0 z-50 flex items-center justify-center bg-[#0B1220]/45 p-4 backdrop-blur-[2px]"
       role="dialog"
       aria-modal="true"
       aria-labelledby="confirm-dialog-title"
+      onClick={(e) => {
+        if (!loading && e.target === e.currentTarget) onCancel();
+      }}
     >
-      <div className="w-full max-w-md rounded-xl border border-[#E5EAF2] bg-white p-6 shadow-xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="ds-animate-dialog-in w-full max-w-md rounded-2xl border border-[var(--border-hairline)] bg-white p-6 shadow-2xl focus:outline-none"
+      >
         <div className="flex items-start justify-between gap-4">
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-indigo-50 text-[#6558F5]">
+            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-[var(--bg-surface-accent)] text-[var(--accent-primary)]">
               <AlertTriangle className="h-5 w-5" />
             </div>
-            <h2 id="confirm-dialog-title" className="text-base font-semibold text-[#182235]">
+            <h2
+              id="confirm-dialog-title"
+              className="font-display text-[17px] font-semibold text-[var(--text-primary)]"
+            >
               {title}
             </h2>
           </div>
-          <button
-            type="button"
+          <Button
+            variant="ghost"
+            size="sm"
             onClick={onCancel}
             disabled={loading}
             aria-label="Close confirmation dialog"
-            className="rounded-md p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-600 focus-visible:outline-2 focus-visible:outline-[#6558F5]"
+            className="h-8 w-8 p-0"
           >
             <X className="h-4 w-4" />
-          </button>
+          </Button>
         </div>
 
-        <p className="mt-3 text-sm leading-relaxed text-[#475569]">{description}</p>
+        <p className="ds-body mt-3">{description}</p>
 
         {affectedDetails.length > 0 && (
-          <ul className="mt-3 space-y-1.5 rounded-lg border border-[#E5EAF2] bg-[#F8FAFC] p-3 text-xs text-[#334155]">
+          <ul className="mt-4 space-y-1.5 rounded-xl bg-[var(--bg-surface-subtle)] p-3.5 text-[13px] text-[var(--text-secondary)]">
             {affectedDetails.map((detail, idx) => (
               <li key={idx} className="leading-relaxed">
                 {detail}
@@ -66,23 +85,13 @@ export const ConfirmDialog: React.FC<ConfirmDialogProps> = ({
           </ul>
         )}
 
-        <div className="mt-6 flex items-center justify-end gap-3">
-          <button
-            type="button"
-            onClick={onCancel}
-            disabled={loading}
-            className="whitespace-nowrap rounded-lg border border-[#E5EAF2] bg-white px-4 py-2 text-sm font-medium text-[#182235] transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-[#6558F5]"
-          >
+        <div className="mt-6 flex items-center justify-end gap-2.5">
+          <Button variant="secondary" size="md" onClick={onCancel} disabled={loading}>
             {cancelLabel}
-          </button>
-          <button
-            type="button"
-            onClick={onConfirm}
-            disabled={loading}
-            className="whitespace-nowrap rounded-lg bg-[#6558F5] px-4 py-2 text-sm font-medium text-white transition-colors hover:bg-[#5446E6] disabled:opacity-60 focus-visible:outline-2 focus-visible:outline-[#6558F5]"
-          >
+          </Button>
+          <Button variant="primary" size="md" onClick={onConfirm} loading={loading}>
             {loading ? 'Processing…' : confirmLabel}
-          </button>
+          </Button>
         </div>
       </div>
     </div>
